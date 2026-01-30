@@ -1,0 +1,6 @@
+transaction_id,product
+T1,SKU001
+T1,SKU002
+T2,SKU001
+T3,SKU002
+T3,SKU001

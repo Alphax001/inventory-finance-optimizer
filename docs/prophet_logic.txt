@@ -1,0 +1,115 @@
+To implement Prophet for demand forecasting in your Inventory Finance Optimizer, you need to transform your raw retail data into a specific time-series format that Prophet understands.
+
+Here is the technical breakdown of the implementation.
+
+1. Input Data Format
+
+Prophet is very strict about its input. You cannot pass date, sku_id, and quantity_sold directly. You must preprocess the data into a two-column DataFrame for each SKU.
+
+Renaming: The columns must be named exactly ds (datestamp) and y (the value to forecast).
+
+Aggregation: Retail data often has multiple entries per day. You must aggregate these into a daily total.
+
+Handling Gaps: If an item didn't sell on a specific Tuesday, the CSV might not have a row. You must "fill in" those missing dates with 0 so the model understands there was zero demand.
+
+Example Input for SKU_101:
+| ds (Date) | y (Quantity) |
+| :--- | :--- |
+| 2023-01-01 | 14 |
+| 2023-01-02 | 0 |
+| 2023-01-03 | 19 |
+
+2. Model Training Steps
+
+Since you have multiple SKUs, you will typically run a loop or a parallel process to train a separate model for each product.
+
+Filter by SKU: Extract all rows for sku_id = 'XYZ'.
+
+Initialize Model:
+
+code
+Python
+download
+content_copy
+expand_less
+from prophet import Prophet
+model = Prophet(daily_seasonality=False, weekly_seasonality=True, yearly_seasonality=True)
+
+Add Holidays (Optional): You can add a built-in country holiday list (e.g., model.add_country_holidays(country_name='US')) so the model knows to expect spikes during Christmas or Black Friday.
+
+Fit the Model:
+
+code
+Python
+download
+content_copy
+expand_less
+model.fit(df) # df contains ds and y
+
+Create Future Dates: Generate a placeholder dataframe for the next 30 days.
+
+code
+Python
+download
+content_copy
+expand_less
+future = model.make_future_dataframe(periods=30)
+
+Predict:
+
+code
+Python
+download
+content_copy
+expand_less
+forecast = model.predict(future)
+3. Output Format
+
+The predict function returns a large dataframe, but you only need these key columns for your system:
+
+Column	Meaning	Use Case
+ds	The future date	Timeline
+yhat	The Forecasted Demand	The "best guess" for sales.
+yhat_lower	Pessimistic Forecast	Used for low-risk items.
+yhat_upper	Optimistic Forecast	Used for Safety Stock calculation.
+4. How Forecast Helps Reorder Decisions
+
+The forecast converts "guessing" into a mathematical formula for your Reorder Point (ROP).
+
+A. Calculating Lead Time Demand
+
+If your supplier takes 7 days to deliver (Lead Time), you need to know how much you will sell during those 7 days.
+
+Calculation: Sum the yhat values for the next 7 days.
+
+Benefit: You don't order based on what you sold last week; you order based on what you are about to sell.
+
+B. Dynamic Safety Stock (The "Buffer")
+
+Instead of keeping a flat "10 units" of extra stock, you use the Uncertainty Interval from Prophet.
+
+Calculation: Safety Stock = (yhat_upper - yhat) * Confidence Factor.
+
+Benefit: If Prophet is very uncertain about a product (high variance), the system tells you to keep more safety stock. If demand is stable, it tells you to lower stock, freezing less cash.
+
+C. Preventing Overstock (The Finance Optimizer)
+
+If Prophet detects a downward trend (e.g., a seasonal product like "Winter Coats" in February), it will lower the yhat values.
+
+Decision: The system will automatically lower the Reorder Point, preventing the retailer from buying stock that will eventually sit on the shelf and expire or require heavy discounting.
+
+Summary Workflow for your Code:
+
+Query PostgreSQL for the last 2 years of sales for SKU_A.
+
+Format to ds and y.
+
+Train Prophet.
+
+Predict 30 days ahead.
+
+Sum the forecast for the Supplier Lead Time.
+
+Compare (Lead Time Demand + Safety Stock) against Current Inventory.
+
+Trigger "Order Now" alert in the FastAPI dashboard if Inventory < ROP.

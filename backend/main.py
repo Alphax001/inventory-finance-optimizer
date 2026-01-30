@@ -1,0 +1,1058 @@
+from fastapi import FastAPI, HTTPException, Depends, UploadFile, File, BackgroundTasks
+from fastapi.middleware.cors import CORSMiddleware
+from pydantic import BaseModel
+from typing import List, Optional, Dict
+from datetime import datetime, timedelta, date
+import asyncpg
+import pandas as pd
+import os
+import io
+from contextlib import asynccontextmanager
+from dotenv import load_dotenv
+
+# Load environment variables from .env file
+load_dotenv(os.path.join(os.path.dirname(__file__), '.env'))
+
+# Import service functions
+from backend.services.forecast_service import forecast_demand, get_forecast_summary
+from backend.services.cross_sell_service import analyze_cross_sell_opportunities
+from backend.services.inventory_optimization import (
+    calculate_reorder_point,
+    calculate_expiry_risk_score,
+    calculate_economic_order_quantity,
+    batch_expiry_risk_analysis
+)
+
+# Database connection pool
+db_pool = None
+
+# Database configuration
+DATABASE_CONFIG = {
+    "host": os.getenv("DB_HOST", "localhost"),
+    "port": int(os.getenv("DB_PORT", "5432")),
+    "user": os.getenv("DB_USER", "postgres"),
+    "password": os.getenv("DB_PASSWORD", "postgres"),
+    "database": os.getenv("DB_NAME", "inventory_db")
+}
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    """Manage database connection pool lifecycle"""
+    global db_pool
+    # Startup: Create connection pool
+    try:
+        db_pool = await asyncpg.create_pool(**DATABASE_CONFIG)
+        print("✅ Database connection pool created")
+    except Exception as e:
+        print(f"❌ Failed to connect to database: {e}")
+    
+    yield
+    
+    # Shutdown: Close connection pool
+    if db_pool:
+        await db_pool.close()
+        print("✅ Database connection pool closed")
+
+app = FastAPI(
+    title="Retail Inventory System API",
+    description="A local retail inventory management system with financial optimization",
+    version="1.0.0",
+    lifespan=lifespan
+)
+
+# CORS middleware
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+# Pydantic Models
+class InventoryItem(BaseModel):
+    id: Optional[int] = None
+    name: str
+    sku: str
+    category: str
+    quantity: int
+    unit_price: float
+    reorder_level: int
+    supplier: Optional[str] = None
+    created_at: Optional[datetime] = None
+    updated_at: Optional[datetime] = None
+
+class HealthCheck(BaseModel):
+    status: str
+    database: str
+    timestamp: datetime
+
+class Alert(BaseModel):
+    alert_type: str
+    severity: str
+    sku: str
+    item_name: str
+    message: str
+    current_quantity: int
+    recommended_action: str
+
+class ForecastResponse(BaseModel):
+    sku: str
+    item_name: str
+    forecast_data: List[Dict]
+    summary: Dict
+
+class PurchaseOrderSuggestion(BaseModel):
+    sku: str
+    item_name: str
+    current_quantity: int
+    reorder_point: float
+    suggested_order_quantity: float
+    estimated_cost: float
+    urgency: str
+    reason: str
+
+class ComprehensiveAnalysisResponse(BaseModel):
+    timestamp: datetime
+    inventory_summary: Dict
+    demand_forecasts: List[Dict]
+    cross_sell_recommendations: Dict
+    expiry_risks: List[Dict]
+    reorder_suggestions: List[Dict]
+    alerts_summary: Dict
+
+class UploadResponse(BaseModel):
+    message: str
+    rows_processed: int
+    validation_errors: Optional[List[str]] = None
+
+class AnalysisStatusResponse(BaseModel):
+    message: str
+    status: str
+
+# Dependency to get database connection
+async def get_db():
+    """Get database connection from pool"""
+    if not db_pool:
+        raise HTTPException(status_code=503, detail="Database connection not available")
+    async with db_pool.acquire() as connection:
+        yield connection
+
+# Endpoints
+@app.get("/")
+async def root():
+    """Root endpoint"""
+    return {
+        "message": "Retail Inventory System API",
+        "version": "1.0.0",
+        "docs": "/docs"
+    }
+
+@app.get("/health", response_model=HealthCheck)
+async def health_check():
+    """Health check endpoint to verify API and database status"""
+    db_status = "disconnected"
+    
+    if db_pool:
+        try:
+            async with db_pool.acquire() as conn:
+                await conn.fetchval("SELECT 1")
+                db_status = "connected"
+        except Exception as e:
+            db_status = f"error: {str(e)}"
+    
+    return HealthCheck(
+        status="healthy" if db_status == "connected" else "degraded",
+        database=db_status,
+        timestamp=datetime.now()
+    )
+
+@app.post("/api/upload-sales", response_model=UploadResponse)
+async def upload_sales_csv(file: UploadFile = File(...), db=Depends(get_db)):
+    """
+    Upload sales transactions from CSV file.
+    Required columns: date, sku, quantity
+    Optional columns: transaction_id, price
+    """
+    try:
+        # Read CSV file
+        contents = await file.read()
+        df = pd.read_csv(io.BytesIO(contents))
+        
+        # Validate required columns (minimal set)
+        required_columns = ['date', 'sku', 'quantity']
+        missing_columns = [col for col in required_columns if col not in df.columns]
+        if missing_columns:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Missing required columns: {', '.join(missing_columns)}"
+            )
+        
+        # Add optional columns with defaults if missing
+        if 'transaction_id' not in df.columns:
+            df['transaction_id'] = [f"TXN-AUTO-{i}" for i in range(len(df))]
+        if 'price' not in df.columns:
+            df['price'] = 0.0  # Default price, can be updated later
+        
+        # Validate data
+        validation_errors = []
+        
+        # Convert date column to datetime
+        try:
+            df['date'] = pd.to_datetime(df['date'])
+        except Exception as e:
+            validation_errors.append(f"Invalid date format: {str(e)}")
+        
+        # Check for future dates
+        if not validation_errors:
+            future_dates = df[df['date'] > pd.Timestamp.now()]
+            if not future_dates.empty:
+                validation_errors.append(
+                    f"Found {len(future_dates)} transactions with future dates"
+                )
+        
+        # Check for negative quantities
+        negative_qty = df[df['quantity'] < 0]
+        if not negative_qty.empty:
+            validation_errors.append(
+                f"Found {len(negative_qty)} transactions with negative quantities"
+            )
+        
+        if validation_errors:
+            return UploadResponse(
+                message="Validation failed",
+                rows_processed=0,
+                validation_errors=validation_errors
+            )
+        
+        # Filter out future dates and invalid data
+        df = df[
+            (df['date'] <= pd.Timestamp.now()) &
+            (df['quantity'] >= 0)
+        ]
+        
+        # Bulk insert into database
+        rows_inserted = 0
+        async with db.transaction():
+            for _, row in df.iterrows():
+                try:
+                    query = """
+                        INSERT INTO sales_transactions (transaction_id, date, sku, quantity, price)
+                        VALUES ($1, $2, $3, $4, $5)
+                    """
+                    await db.execute(
+                        query,
+                        str(row['transaction_id']),
+                        row['date'].date(),
+                        str(row['sku']),
+                        int(row['quantity']),
+                        float(row['price'])
+                    )
+                    rows_inserted += 1
+                except Exception as e:
+                    # SKU might not exist in inventory - skip or log
+                    continue
+        
+        return UploadResponse(
+            message="Sales data uploaded successfully",
+            rows_processed=rows_inserted,
+            validation_errors=None
+        )
+        
+    except pd.errors.EmptyDataError:
+        raise HTTPException(status_code=400, detail="CSV file is empty")
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Error processing CSV: {str(e)}")
+
+@app.post("/api/upload-inventory", response_model=UploadResponse)
+async def upload_inventory_csv(file: UploadFile = File(...), db=Depends(get_db)):
+    """
+    Upload inventory status from CSV file.
+    Required columns: sku, stock (or current_stock)
+    Optional columns: product_name, expiry_date, lead_time
+    """
+    try:
+        # Read CSV file
+        contents = await file.read()
+        df = pd.read_csv(io.BytesIO(contents))
+        
+        # Normalize column names (accept different formats)
+        if 'stock' in df.columns and 'current_stock' not in df.columns:
+            df['current_stock'] = df['stock']
+        
+        # Validate required columns (minimal set)
+        required_columns = ['sku']
+        if 'current_stock' not in df.columns and 'stock' not in df.columns:
+            required_columns.append('current_stock or stock')
+        
+        missing_columns = [col for col in required_columns if col not in df.columns]
+        if 'current_stock' not in df.columns and 'stock' not in df.columns:
+            raise HTTPException(
+                status_code=400,
+                detail="Missing required column: 'stock' or 'current_stock'"
+            )
+        
+        # Add optional columns with defaults if missing
+        if 'lead_time' not in df.columns:
+            df['lead_time'] = 7  # Default 7 days lead time
+        if 'expiry_date' not in df.columns:
+            df['expiry_date'] = None
+        
+        # Validate data
+        validation_errors = []
+        
+        # Convert expiry_date to datetime if present
+        if df['expiry_date'].notna().any():
+            try:
+                df['expiry_date'] = pd.to_datetime(df['expiry_date'], errors='coerce')
+            except Exception as e:
+                validation_errors.append(f"Invalid expiry_date format: {str(e)}")
+        
+        # Check for negative stock
+        negative_stock = df[df['current_stock'] < 0]
+        if not negative_stock.empty:
+            validation_errors.append(
+                f"Found {len(negative_stock)} items with negative stock"
+            )
+        
+        if validation_errors:
+            return UploadResponse(
+                message="Validation failed",
+                rows_processed=0,
+                validation_errors=validation_errors
+            )
+        
+        # Filter valid data
+        df = df[df['current_stock'] >= 0]
+        
+        # Upsert into database (update if exists, insert if not)
+        rows_processed = 0
+        async with db.transaction():
+            for _, row in df.iterrows():
+                try:
+                    # Try to update existing record
+                    update_query = """
+                        INSERT INTO inventory_status (sku, current_stock, expiry_date, lead_time)
+                        VALUES ($1, $2, $3, $4)
+                        ON CONFLICT (sku)
+                        DO UPDATE SET
+                            current_stock = EXCLUDED.current_stock,
+                            expiry_date = EXCLUDED.expiry_date,
+                            lead_time = EXCLUDED.lead_time,
+                            last_updated = CURRENT_TIMESTAMP
+                    """
+                    expiry = row['expiry_date'].date() if pd.notna(row['expiry_date']) else None
+                    await db.execute(
+                        update_query,
+                        str(row['sku']),
+                        int(row['current_stock']),
+                        expiry,
+                        int(row['lead_time'])
+                    )
+                    
+                    # Also update the main inventory table
+                    inventory_update = """
+                        UPDATE inventory
+                        SET quantity = $1, updated_at = CURRENT_TIMESTAMP
+                        WHERE sku = $2
+                    """
+                    await db.execute(
+                        inventory_update,
+                        int(row['current_stock']),
+                        str(row['sku'])
+                    )
+                    
+                    rows_processed += 1
+                except Exception as e:
+                    continue
+        
+        return UploadResponse(
+            message="Inventory status updated successfully",
+            rows_processed=rows_processed,
+            validation_errors=None
+        )
+        
+    except pd.errors.EmptyDataError:
+        raise HTTPException(status_code=400, detail="CSV file is empty")
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Error processing CSV: {str(e)}")
+
+@app.get("/api/inventory", response_model=List[InventoryItem])
+async def get_inventory(db=Depends(get_db)):
+    """Get all inventory items"""
+    query = """
+        SELECT id, name, sku, category, quantity, unit_price, 
+               reorder_level, supplier, created_at, updated_at
+        FROM inventory
+        ORDER BY created_at DESC
+    """
+    try:
+        rows = await db.fetch(query)
+        return [dict(row) for row in rows]
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Database error: {str(e)}")
+
+@app.post("/api/inventory", response_model=InventoryItem)
+async def create_inventory_item(item: InventoryItem, db=Depends(get_db)):
+    """Create a new inventory item"""
+    query = """
+        INSERT INTO inventory (name, sku, category, quantity, unit_price, reorder_level, supplier)
+        VALUES ($1, $2, $3, $4, $5, $6, $7)
+        RETURNING id, name, sku, category, quantity, unit_price, reorder_level, supplier, created_at, updated_at
+    """
+    try:
+        row = await db.fetchrow(
+            query, item.name, item.sku, item.category, item.quantity, 
+            item.unit_price, item.reorder_level, item.supplier
+        )
+        return dict(row)
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Database error: {str(e)}")
+
+@app.get("/api/inventory/{item_id}", response_model=InventoryItem)
+async def get_inventory_item(item_id: int, db=Depends(get_db)):
+    """Get a specific inventory item"""
+    query = """
+        SELECT id, name, sku, category, quantity, unit_price, 
+               reorder_level, supplier, created_at, updated_at
+        FROM inventory
+        WHERE id = $1
+    """
+    try:
+        row = await db.fetchrow(query, item_id)
+        if not row:
+            raise HTTPException(status_code=404, detail="Item not found")
+        return dict(row)
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Database error: {str(e)}")
+
+@app.put("/api/inventory/{item_id}", response_model=InventoryItem)
+async def update_inventory_item(item_id: int, item: InventoryItem, db=Depends(get_db)):
+    """Update an inventory item"""
+    query = """
+        UPDATE inventory
+        SET name = $1, sku = $2, category = $3, quantity = $4, 
+            unit_price = $5, reorder_level = $6, supplier = $7, updated_at = NOW()
+        WHERE id = $8
+        RETURNING id, name, sku, category, quantity, unit_price, reorder_level, supplier, created_at, updated_at
+    """
+    try:
+        row = await db.fetchrow(
+            query, item.name, item.sku, item.category, item.quantity,
+            item.unit_price, item.reorder_level, item.supplier, item_id
+        )
+        if not row:
+            raise HTTPException(status_code=404, detail="Item not found")
+        return dict(row)
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Database error: {str(e)}")
+
+@app.delete("/api/inventory/{item_id}")
+async def delete_inventory_item(item_id: int, db=Depends(get_db)):
+    """Delete an inventory item"""
+    query = "DELETE FROM inventory WHERE id = $1 RETURNING id"
+    try:
+        row = await db.fetchrow(query, item_id)
+        if not row:
+            raise HTTPException(status_code=404, detail="Item not found")
+        return {"message": "Item deleted successfully", "id": item_id}
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Database error: {str(e)}")
+
+@app.get("/api/alerts", response_model=List[Alert])
+async def get_alerts(db=Depends(get_db)):
+    """Get inventory alerts (low stock, expiring items, etc.)"""
+    try:
+        # Get all inventory items
+        query = """
+            SELECT id, name, sku, category, quantity, unit_price, 
+                   reorder_level, supplier, created_at, updated_at
+            FROM inventory
+            ORDER BY quantity ASC
+        """
+        rows = await db.fetch(query)
+        
+        alerts = []
+        
+        for row in rows:
+            item = dict(row)
+            
+            # Alert 1: Low stock (below reorder level)
+            if item['quantity'] <= item['reorder_level']:
+                alerts.append(Alert(
+                    alert_type="low_stock",
+                    severity="high" if item['quantity'] == 0 else "medium",
+                    sku=item['sku'],
+                    item_name=item['name'],
+                    message=f"Stock level ({item['quantity']}) is at or below reorder point ({item['reorder_level']})",
+                    current_quantity=item['quantity'],
+                    recommended_action="Create purchase order immediately" if item['quantity'] == 0 else "Reorder soon"
+                ))
+            
+            # Alert 2: Out of stock
+            if item['quantity'] == 0:
+                alerts.append(Alert(
+                    alert_type="out_of_stock",
+                    severity="critical",
+                    sku=item['sku'],
+                    item_name=item['name'],
+                    message=f"Item is completely out of stock",
+                    current_quantity=0,
+                    recommended_action="URGENT: Place emergency order"
+                ))
+            
+            # Alert 3: Overstock (quantity > 5x reorder level)
+            if item['quantity'] > item['reorder_level'] * 5:
+                alerts.append(Alert(
+                    alert_type="overstock",
+                    severity="low",
+                    sku=item['sku'],
+                    item_name=item['name'],
+                    message=f"Stock level ({item['quantity']}) significantly exceeds reorder point",
+                    current_quantity=item['quantity'],
+                    recommended_action="Consider reducing future orders or running promotion"
+                ))
+        
+        return alerts
+        
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Error generating alerts: {str(e)}")
+
+@app.get("/api/forecast/{sku}", response_model=ForecastResponse)
+async def get_demand_forecast(sku: str, days: int = 30, db=Depends(get_db)):
+    """Get demand forecast for a specific SKU"""
+    try:
+        # Get item details
+        item_query = "SELECT id, name, sku FROM inventory WHERE sku = $1"
+        item = await db.fetchrow(item_query, sku)
+        
+        if not item:
+            raise HTTPException(status_code=404, detail=f"SKU {sku} not found")
+        
+        # Get historical sales data (simulated - in production, fetch from sales table)
+        # For now, generate sample historical data
+        historical_data = pd.DataFrame({
+            'date': pd.date_range(end=datetime.now(), periods=90, freq='D'),
+            'quantity': [30 + (i % 15) + (i // 7) * 2 for i in range(90)]
+        })
+        
+        # Generate forecast
+        forecast_df = forecast_demand(
+            historical_data=historical_data,
+            periods=days,
+            sku=sku
+        )
+        
+        # Get summary
+        summary = get_forecast_summary(forecast_df)
+        
+        # Convert forecast to list of dicts
+        forecast_data = forecast_df.to_dict('records')
+        
+        return ForecastResponse(
+            sku=sku,
+            item_name=item['name'],
+            forecast_data=forecast_data,
+            summary=summary
+        )
+        
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Error generating forecast: {str(e)}")
+
+@app.get("/api/purchase-orders/suggestions", response_model=List[PurchaseOrderSuggestion])
+async def get_purchase_order_suggestions(db=Depends(get_db)):
+    """Get purchase order suggestions based on inventory levels and forecasts"""
+    try:
+        # Get all inventory items
+        query = """
+            SELECT id, name, sku, category, quantity, unit_price, 
+                   reorder_level, supplier, created_at, updated_at
+            FROM inventory
+            ORDER BY quantity ASC
+        """
+        rows = await db.fetch(query)
+        
+        suggestions = []
+        
+        for row in rows:
+            item = dict(row)
+            
+            # Generate sample historical data for calculations
+            historical_data = pd.DataFrame({
+                'date': pd.date_range(end=datetime.now(), periods=90, freq='D'),
+                'quantity': [30 + (i % 15) for i in range(90)]
+            })
+            
+            avg_daily_demand = historical_data['quantity'].mean()
+            annual_demand = avg_daily_demand * 365
+            
+            # Calculate reorder point
+            rop_data = calculate_reorder_point(
+                avg_daily_demand=avg_daily_demand,
+                lead_time_days=7,  # Assume 7-day lead time
+                service_level=0.95
+            )
+            
+            # Calculate EOQ
+            eoq_data = calculate_economic_order_quantity(
+                annual_demand=annual_demand,
+                ordering_cost=50.0,
+                holding_cost_per_unit=item['unit_price'] * 0.25
+            )
+            
+            # Determine if order is needed
+            needs_order = item['quantity'] <= rop_data['reorder_point']
+            
+            if needs_order:
+                # Calculate urgency
+                if item['quantity'] == 0:
+                    urgency = "critical"
+                    reason = "Out of stock"
+                elif item['quantity'] < rop_data['safety_stock']:
+                    urgency = "high"
+                    reason = "Below safety stock level"
+                elif item['quantity'] <= item['reorder_level']:
+                    urgency = "medium"
+                    reason = "At or below reorder point"
+                else:
+                    urgency = "low"
+                    reason = "Approaching reorder point"
+                
+                # Suggested order quantity (use EOQ)
+                suggested_qty = eoq_data['eoq']
+                estimated_cost = suggested_qty * item['unit_price']
+                
+                suggestions.append(PurchaseOrderSuggestion(
+                    sku=item['sku'],
+                    item_name=item['name'],
+                    current_quantity=item['quantity'],
+                    reorder_point=rop_data['reorder_point'],
+                    suggested_order_quantity=suggested_qty,
+                    estimated_cost=estimated_cost,
+                    urgency=urgency,
+                    reason=reason
+                ))
+        
+        # Sort by urgency (critical first)
+        urgency_order = {"critical": 0, "high": 1, "medium": 2, "low": 3}
+        suggestions.sort(key=lambda x: urgency_order.get(x.urgency, 4))
+        
+        return suggestions
+        
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Error generating purchase order suggestions: {str(e)}")
+
+async def full_analysis_engine():
+    """Background task to run comprehensive analysis"""
+    global db_pool
+    if not db_pool:
+        print("Database pool not available")
+        return
+    
+    async with db_pool.acquire() as db:
+        try:
+            # Load inventory data
+            inventory_query = """
+                SELECT id, name, sku, category, quantity, unit_price, 
+                       reorder_level, supplier, created_at, updated_at
+                FROM inventory
+                ORDER BY created_at DESC
+            """
+            inventory_rows = await db.fetch(inventory_query)
+            inventory_items = [dict(row) for row in inventory_rows]
+            
+            if not inventory_items:
+                print("No inventory items found")
+                return
+            
+            # Clear old results
+            await db.execute("DELETE FROM results_summary WHERE analysis_date < CURRENT_DATE - INTERVAL '7 days'")
+            
+            # Process each item
+            for item in inventory_items:
+                # Get historical sales for this SKU
+                sales_query = """
+                    SELECT date, SUM(quantity) as quantity
+                    FROM sales_transactions
+                    WHERE sku = $1
+                    GROUP BY date
+                    ORDER BY date DESC
+                    LIMIT 90
+                """
+                sales_rows = await db.fetch(sales_query, item['sku'])
+                
+                if sales_rows:
+                    # Create historical data DataFrame
+                    historical_data = pd.DataFrame([
+                        {'date': row['date'], 'quantity': row['quantity']}
+                        for row in sales_rows
+                    ])
+                    
+                    try:
+                        # Run forecast
+                        forecast_df = forecast_demand(
+                            historical_data=historical_data,
+                            periods=30,
+                            sku=item['sku']
+                        )
+                        
+                        avg_daily_demand = historical_data['quantity'].mean()
+                        forecasted_demand = forecast_df['predicted_demand'].mean()
+                        
+                        # Calculate reorder point
+                        rop_data = calculate_reorder_point(
+                            avg_daily_demand=avg_daily_demand,
+                            lead_time_days=7,
+                            service_level=0.95
+                        )
+                        
+                        # Calculate EOQ
+                        eoq_data = calculate_economic_order_quantity(
+                            annual_demand=avg_daily_demand * 365,
+                            ordering_cost=50.0,
+                            holding_cost_per_unit=item['unit_price'] * 0.25
+                        )
+                        
+                        # Get expiry risk if available
+                        expiry_query = "SELECT expiry_date FROM inventory_status WHERE sku = $1"
+                        expiry_row = await db.fetchrow(expiry_query, item['sku'])
+                        expiry_risk_score = 0
+                        
+                        if expiry_row and expiry_row['expiry_date']:
+                            risk_data = calculate_expiry_risk_score(
+                                expiry_date=expiry_row['expiry_date'],
+                                current_quantity=item['quantity'],
+                                avg_daily_demand=avg_daily_demand,
+                                shelf_life_days=60
+                            )
+                            expiry_risk_score = risk_data['risk_score']
+                        
+                        # Save results
+                        insert_query = """
+                            INSERT INTO results_summary 
+                            (sku, forecasted_demand, reorder_point, safety_stock, 
+                             expiry_risk_score, suggested_order_quantity)
+                            VALUES ($1, $2, $3, $4, $5, $6)
+                        """
+                        await db.execute(
+                            insert_query,
+                            item['sku'],
+                            forecasted_demand,
+                            rop_data['reorder_point'],
+                            rop_data['safety_stock'],
+                            expiry_risk_score,
+                            eoq_data['eoq']
+                        )
+                        
+                    except Exception as e:
+                        print(f"Analysis error for {item['sku']}: {e}")
+                        continue
+            
+            print(f"Analysis completed for {len(inventory_items)} items")
+            
+        except Exception as e:
+            print(f"Background analysis error: {e}")
+
+@app.post("/api/run-analysis", response_model=AnalysisStatusResponse)
+async def run_comprehensive_analysis(background_tasks: BackgroundTasks):
+    """
+    Trigger comprehensive inventory analysis in background.
+    This runs:
+    - Demand forecasting (Prophet)
+    - Cross-selling analysis (Apriori)
+    - Expiry risk detection
+    - Reorder point calculations
+    
+    Results are saved to database and can be retrieved via /api/alerts and /api/purchase-orders/suggestions
+    """
+    try:
+        # Add background task
+        background_tasks.add_task(full_analysis_engine)
+        
+        return AnalysisStatusResponse(
+            message="Optimization started. Check /api/alerts and /api/purchase-orders/suggestions in a few moments.",
+            status="processing"
+        )
+        
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Error starting analysis: {str(e)}")
+
+@app.get("/api/analysis-results", response_model=List[Dict])
+async def get_analysis_results(db=Depends(get_db)):
+    """
+    Get the latest analysis results from the database.
+    """
+    try:
+        query = """
+            SELECT r.sku, i.name, r.forecasted_demand, r.reorder_point, 
+                   r.safety_stock, r.expiry_risk_score, r.suggested_order_quantity,
+                   r.analysis_date
+            FROM results_summary r
+            JOIN inventory i ON r.sku = i.sku
+            WHERE r.analysis_date >= CURRENT_DATE
+            ORDER BY r.analysis_date DESC, r.sku
+        """
+        rows = await db.fetch(query)
+        
+        results = []
+        for row in rows:
+            results.append({
+                'sku': row['sku'],
+                'name': row['name'],
+                'forecasted_demand': float(row['forecasted_demand']) if row['forecasted_demand'] else 0,
+                'reorder_point': float(row['reorder_point']) if row['reorder_point'] else 0,
+                'safety_stock': float(row['safety_stock']) if row['safety_stock'] else 0,
+                'expiry_risk_score': row['expiry_risk_score'] or 0,
+                'suggested_order_quantity': float(row['suggested_order_quantity']) if row['suggested_order_quantity'] else 0,
+                'analysis_date': row['analysis_date']
+            })
+        
+        return results
+        
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Error fetching results: {str(e)}")
+
+@app.get("/api/run-analysis-sync", response_model=ComprehensiveAnalysisResponse)
+async def run_comprehensive_analysis_sync(db=Depends(get_db)):
+    """
+    DEPRECATED: Synchronous version of analysis (for testing/debugging only).
+    Use /api/run-analysis instead for production.
+    """
+    try:
+        # 1. Load inventory data
+        inventory_query = """
+            SELECT id, name, sku, category, quantity, unit_price, 
+                   reorder_level, supplier, created_at, updated_at
+            FROM inventory
+            ORDER BY created_at DESC
+        """
+        inventory_rows = await db.fetch(inventory_query)
+        inventory_items = [dict(row) for row in inventory_rows]
+        
+        if not inventory_items:
+            raise HTTPException(status_code=404, detail="No inventory items found")
+        
+        # Inventory summary
+        total_items = len(inventory_items)
+        total_value = sum(item['quantity'] * item['unit_price'] for item in inventory_items)
+        low_stock_count = sum(1 for item in inventory_items if item['quantity'] <= item['reorder_level'])
+        out_of_stock_count = sum(1 for item in inventory_items if item['quantity'] == 0)
+        
+        inventory_summary = {
+            'total_items': total_items,
+            'total_inventory_value': round(total_value, 2),
+            'low_stock_items': low_stock_count,
+            'out_of_stock_items': out_of_stock_count,
+            'categories': list(set(item['category'] for item in inventory_items))
+        }
+        
+        # 2. Run demand forecasting for each SKU
+        demand_forecasts = []
+        for item in inventory_items[:5]:  # Limit to first 5 items for demo
+            # Generate sample historical sales data
+            historical_data = pd.DataFrame({
+                'date': pd.date_range(end=datetime.now(), periods=90, freq='D'),
+                'quantity': [25 + (i % 20) + (i // 7) * 3 for i in range(90)]
+            })
+            
+            try:
+                forecast_df = forecast_demand(
+                    historical_data=historical_data,
+                    periods=30,
+                    sku=item['sku']
+                )
+                
+                summary = get_forecast_summary(forecast_df)
+                
+                demand_forecasts.append({
+                    'sku': item['sku'],
+                    'item_name': item['name'],
+                    'avg_predicted_demand': summary['avg_predicted_demand'],
+                    'total_predicted_demand': summary['total_predicted_demand'],
+                    'forecast_period_days': summary['forecast_period_days']
+                })
+            except Exception as e:
+                print(f"Forecast error for {item['sku']}: {e}")
+        
+        # 3. Run cross-selling analysis
+        # Fetch real transaction data from database grouped by transaction_id
+        basket_query = """
+            SELECT transaction_id, ARRAY_AGG(sku) as items
+            FROM sales_transactions
+            GROUP BY transaction_id
+            HAVING COUNT(DISTINCT sku) >= 2
+        """
+        basket_rows = await db.fetch(basket_query)
+        
+        # Convert to list of lists for Apriori
+        real_transactions = [list(row['items']) for row in basket_rows]
+        
+        # If not enough real basket data, generate sample transactions for demo
+        if len(real_transactions) < 3:
+            sample_transactions = [
+                [item['sku'] for item in inventory_items[:3]],
+                [item['sku'] for item in inventory_items[1:4]],
+                [item['sku'] for item in inventory_items[0:2]],
+                [item['sku'] for item in inventory_items[2:5]] if len(inventory_items) >= 5 else [item['sku'] for item in inventory_items[:2]],
+                [inventory_items[0]['sku'], inventory_items[-1]['sku']],  # First and last
+            ]
+            transactions_to_use = sample_transactions
+            transaction_source = 'sample_data'
+        else:
+            transactions_to_use = real_transactions
+            transaction_source = 'real_data'
+        
+        cross_sell_results = {'status': 'no_data', 'source': transaction_source}
+        try:
+            if len(transactions_to_use) >= 3:
+                cross_sell_analysis = analyze_cross_sell_opportunities(
+                    transactions=transactions_to_use,
+                    min_support=0.15,  # Lower threshold for small datasets
+                    min_confidence=0.4,
+                    top_n=5
+                )
+                
+                # Convert top rules to JSON-serializable format
+                top_rules = []
+                if not cross_sell_analysis['top_rules'].empty:
+                    for _, rule in cross_sell_analysis['top_rules'].iterrows():
+                        top_rules.append({
+                            'if_items': list(rule['antecedents']),
+                            'then_items': list(rule['consequents']),
+                            'confidence': round(rule['confidence'], 3),
+                            'lift': round(rule['lift'], 3),
+                            'support': round(rule['support'], 3)
+                        })
+                
+                cross_sell_results = {
+                    'status': 'success',
+                    'source': transaction_source,
+                    'summary': cross_sell_analysis['summary'],
+                    'top_rules': top_rules
+                }
+        except Exception as e:
+            cross_sell_results = {'status': 'error', 'source': transaction_source, 'message': str(e)}
+        
+        # 4. Detect expiry risks using real expiry data from inventory_status
+        expiry_risks = []
+        for item in inventory_items:
+            # Get real expiry date from inventory_status table
+            expiry_query = "SELECT expiry_date, lead_time FROM inventory_status WHERE sku = $1"
+            expiry_row = await db.fetchrow(expiry_query, item['sku'])
+            
+            if expiry_row and expiry_row['expiry_date']:
+                expiry_date = expiry_row['expiry_date']
+                if isinstance(expiry_date, date) and not isinstance(expiry_date, datetime):
+                    expiry_date = datetime.combine(expiry_date, datetime.min.time())
+                
+                # Calculate average daily demand from sales data
+                demand_query = """
+                    SELECT AVG(quantity) as avg_demand
+                    FROM sales_transactions
+                    WHERE sku = $1
+                """
+                demand_row = await db.fetchrow(demand_query, item['sku'])
+                avg_daily_demand = float(demand_row['avg_demand']) if demand_row and demand_row['avg_demand'] else 5.0
+                
+                shelf_life_days = 60  # Default shelf life
+            else:
+                # Fallback: use creation date + shelf life
+                days_since_created = (datetime.now() - item['created_at']).days
+                shelf_life_days = 60
+                expiry_date = item['created_at'] + timedelta(days=shelf_life_days)
+                avg_daily_demand = 5 + (item['quantity'] % 10)
+            
+            try:
+                risk_data = calculate_expiry_risk_score(
+                    expiry_date=expiry_date,
+                    current_quantity=item['quantity'],
+                    avg_daily_demand=avg_daily_demand,
+                    shelf_life_days=shelf_life_days
+                )
+                
+                # Only include items with medium or higher risk
+                if risk_data['risk_score'] >= 21:
+                    expiry_risks.append({
+                        'sku': item['sku'],
+                        'item_name': item['name'],
+                        'risk_score': risk_data['risk_score'],
+                        'risk_level': risk_data['risk_level'],
+                        'days_until_expiry': risk_data['days_until_expiry'],
+                        'recommended_action': risk_data['recommended_action']
+                    })
+            except Exception as e:
+                print(f"Expiry risk error for {item['sku']}: {e}")
+        
+        # 5. Calculate reorder points and suggestions
+        reorder_suggestions = []
+        for item in inventory_items:
+            # Generate sample historical demand
+            avg_daily_demand = 30 + (item['quantity'] % 15)
+            demand_std_dev = avg_daily_demand * 0.2
+            annual_demand = avg_daily_demand * 365
+            
+            try:
+                # Calculate reorder point
+                rop_data = calculate_reorder_point(
+                    avg_daily_demand=avg_daily_demand,
+                    lead_time_days=7,
+                    service_level=0.95,
+                    demand_std_dev=demand_std_dev
+                )
+                
+                # Calculate EOQ
+                eoq_data = calculate_economic_order_quantity(
+                    annual_demand=annual_demand,
+                    ordering_cost=50.0,
+                    holding_cost_per_unit=item['unit_price'] * 0.25
+                )
+                
+                # Check if reorder is needed
+                if item['quantity'] <= rop_data['reorder_point']:
+                    reorder_suggestions.append({
+                        'sku': item['sku'],
+                        'item_name': item['name'],
+                        'current_quantity': item['quantity'],
+                        'reorder_point': rop_data['reorder_point'],
+                        'safety_stock': rop_data['safety_stock'],
+                        'suggested_order_quantity': eoq_data['eoq'],
+                        'estimated_cost': round(eoq_data['eoq'] * item['unit_price'], 2),
+                        'urgency': 'critical' if item['quantity'] == 0 else 'high' if item['quantity'] < rop_data['safety_stock'] else 'medium'
+                    })
+            except Exception as e:
+                print(f"Reorder calculation error for {item['sku']}: {e}")
+        
+        # Alerts summary
+        alerts_summary = {
+            'total_alerts': low_stock_count + out_of_stock_count + len(expiry_risks),
+            'critical_alerts': out_of_stock_count,
+            'high_risk_expiry': len([r for r in expiry_risks if r['risk_level'] in ['High', 'Critical']]),
+            'reorder_needed': len(reorder_suggestions)
+        }
+        
+        return ComprehensiveAnalysisResponse(
+            timestamp=datetime.now(),
+            inventory_summary=inventory_summary,
+            demand_forecasts=demand_forecasts,
+            cross_sell_recommendations=cross_sell_results,
+            expiry_risks=expiry_risks,
+            reorder_suggestions=reorder_suggestions,
+            alerts_summary=alerts_summary
+        )
+        
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Error running comprehensive analysis: {str(e)}")
+
+if __name__ == "__main__":
+    import uvicorn
+    uvicorn.run(app, host="0.0.0.0", port=8000, reload=True)

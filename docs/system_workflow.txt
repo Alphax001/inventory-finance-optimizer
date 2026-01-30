@@ -1,0 +1,81 @@
+This workflow describes how your Inventory Finance Optimizer processes raw sales data into actionable financial and operational insights.
+
+Since this is a local/LAN-based system, the flow focuses on data security, speed, and local resource management.
+
+Step 1: Data Ingestion (The Input)
+
+The process begins when the retailer uploads or syncs their Point of Sale (POS) data.
+
+CSV Upload: The user selects a local CSV file (containing TransactionID, Date, ProductID, Quantity, Price, and ExpiryDate).
+
+FastAPI Processing: A FastAPI endpoint receives the file. Python’s Pandas library validates the data (checking for missing values or wrong formats).
+
+Database Storage: The cleaned data is pushed into PostgreSQL.
+
+Tables include: Sales, Products, Inventory_Levels, and Supplier_Info.
+
+Step 2: The Analytical Engine (The Processing)
+
+Once the data is in PostgreSQL, the Python backend runs four distinct logic modules:
+
+A. Demand Forecasting (Prophet)
+
+Action: Python pulls historical sales sequences (e.g., total daily sales for "Product A" over 2 years).
+
+Logic: The Prophet library analyzes seasonality (e.g., "we sell more on Saturdays") and trends (e.g., "sales are growing 5% monthly").
+
+Result: It predicts sales volumes for the next 7, 30, or 90 days.
+
+B. Cross-Selling Insights (Apriori)
+
+Action: The system scans transaction IDs to see which items appear together frequently.
+
+Logic: The Apriori algorithm calculates Support (how often a combo appears) and Confidence (the likelihood item B is bought if item A is bought).
+
+Result: It generates "Association Rules" (e.g., "Customers who buy Coffee also buy Biscuits 70% of the time").
+
+C. Expiry Risk Detection
+
+Action: A simple SQL query compares the current system date against the ExpiryDate stored in the database.
+
+Logic: The system categorizes items into "Risk Zones" (e.g., Expires in <15 days = High Risk; 15–30 days = Medium Risk).
+
+Result: Flags specific batches that need to be discounted or moved to the front of the shelf immediately.
+
+D. Reorder Point (ROP) Calculation
+
+Action: Combines the Prophet forecast with current stock levels.
+
+Logic: It uses the formula: (Lead Time × Daily Forecasted Demand) + Safety Stock.
+
+Result: Calculates the exact stock level at which a new order must be placed to avoid running out.
+
+Step 3: API Orchestration (The Communication)
+
+FastAPI acts as the "waiter" between the database/models and the user interface.
+
+It creates REST API Endpoints (e.g., GET /api/v1/forecasts or GET /api/v1/alerts).
+
+When a user opens the dashboard, the frontend sends a request to these endpoints.
+
+FastAPI executes the Python functions, retrieves the results from the models, and sends them back as a JSON response.
+
+Step 4: Final Output (The User Dashboard)
+
+The user (Retail Manager) sees a desktop interface with four main views:
+
+Purchasing Guide: "Prophet predicts you need 500 units of Milk next week. Your current ROP says order now."
+
+Bundle Suggestions: "Place Biscuits next to Coffee to increase revenue based on Apriori results."
+
+Liquidation Alerts: "30 units of Yogurt expire in 5 days. Suggesting a 20% discount to recover capital."
+
+Financial Optimizer: A summary showing how much "dead capital" is tied up in slow-moving stock versus high-demand stock.
+
+Local/LAN Infrastructure Summary
+
+Server: A single local PC runs the FastAPI server and PostgreSQL.
+
+Clients: Other PCs on the same shop WiFi connect via the server’s local IP (e.g., http://192.168.1.5:8000).
+
+Data Privacy: No data ever leaves the shop’s physical premises, making it fast and secure for sensitive retail figures.

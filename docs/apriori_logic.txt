@@ -1,0 +1,98 @@
+In your Inventory Finance Optimizer, the Apriori algorithm is used to uncover hidden patterns in customer behavior. It identifies products that "belong together," allowing the retailer to increase the average transaction value through bundling.
+
+Here is the breakdown of the algorithm using your transaction_id and product_id data.
+
+1. The Core Metrics
+
+To find a "Rule" (e.g., If a customer buys Bread, they also buy Butter), Apriori calculates three key scores:
+
+A. Support (The Popularity)
+
+Support measures how frequently an item or a combination of items appears in the entire dataset.
+
+Formula: (Transactions containing Item A) / (Total Transactions)
+
+Purpose: It filters out "noise." If a product combo only happened once in 10,000 sales, it’s not a trend; it’s a fluke. You only care about combos with a Minimum Support (e.g., 1%).
+
+B. Confidence (The Likelihood)
+
+Confidence measures how often the "Rule" is actually true. If someone buys Item A, how likely are they to buy Item B?
+
+Formula: (Transactions containing both A and B) / (Transactions containing A)
+
+Example: If 100 people bought Bread, and 70 of them also bought Butter, the Confidence is 70%.
+
+C. Lift (The Strength/Reliability)
+
+Lift is the most important metric for your "Finance Optimizer" because it tells you if the association is real or just a coincidence.
+
+Formula: Confidence(A → B) / Support(B)
+
+How to interpret it:
+
+Lift > 1: There is a strong positive association. (They really belong together).
+
+Lift = 1: There is no association. (It’s just random chance).
+
+Lift < 1: There is a negative association. (If they buy A, they are less likely to buy B—perhaps because B is a competitor's version of A).
+
+2. How the Algorithm Works (Step-by-Step)
+
+Find Frequent Items: The system looks at all product_ids and keeps only those that meet the "Minimum Support" (e.g., sold at least 10 times).
+
+Create Pairs: It takes those frequent items and creates pairs (Bread + Butter, Bread + Milk, etc.).
+
+Pruning: It throws away any pair that doesn't meet the Support threshold.
+
+Repeat: It tries to create triplets (Bread + Butter + Eggs) and continues until no more frequent sets can be found.
+
+Generate Rules: For the remaining sets, it calculates Confidence and Lift.
+
+3. How to Suggest Product Bundles
+
+Once the backend processes the data, your FastAPI system should output suggestions based on these rules. Here is how you turn math into retail strategy:
+
+Scenario A: The "Direct Bundle" (High Lift + High Confidence)
+
+Insight: "90% of people who buy a Flashlight also buy Batteries (Lift: 5.0)."
+
+System Suggestion: "Create a physical bundle or a 'Frequently Bought Together' prompt on the POS screen."
+
+Scenario B: The "Strategic Discount" (High Lift + Low Support)
+
+Insight: "People who buy Organic Flour almost always buy Expensive Honey, but this doesn't happen often overall."
+
+System Suggestion: "Since the Honey is high-margin, offer a small discount on the Flour to trigger the sale of the Honey."
+
+Scenario C: The "Floor Layout" (High Support + High Lift)
+
+Insight: "Milk and Cereal have a very high association."
+
+System Suggestion: "Place these items at opposite ends of the aisle. The customer will walk past other items (increasing 'impulse buy' chances) to get to the second item in the pair."
+
+4. Technical Implementation Tip for your Project
+
+Since you are using Python, you don't need to write the math from scratch. Use the mlxtend library:
+
+code
+Python
+download
+content_copy
+expand_less
+from mlxtend.frequent_patterns import apriori, association_rules
+
+# 1. Transform your SQL data into a "One-Hot" Matrix
+# (Rows = Transactions, Columns = Products, Values = 1 or 0)
+
+# 2. Run Apriori
+frequent_itemsets = apriori(df_matrix, min_support=0.02, use_colnames=True)
+
+# 3. Generate Rules
+rules = association_rules(frequent_itemsets, metric="lift", min_threshold=1.2)
+
+# 4. Filter for your Dashboard
+top_bundles = rules.sort_values('lift', ascending=False).head(10)
+
+Output for your UI:
+
+"Bundle Alert: SKU_101 (Coffee) and SKU_202 (Creamer) have a Lift of 3.2. Consider a 5% bundle discount to clear stock."
