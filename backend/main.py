@@ -605,6 +605,9 @@ async def get_purchase_order_suggestions(db=Depends(get_db)):
         for row in rows:
             item = dict(row)
             
+            # Convert Decimal to float for calculations
+            unit_price = float(item['unit_price'])
+            
             # Generate sample historical data for calculations
             historical_data = pd.DataFrame({
                 'date': pd.date_range(end=datetime.now(), periods=90, freq='D'),
@@ -625,7 +628,7 @@ async def get_purchase_order_suggestions(db=Depends(get_db)):
             eoq_data = calculate_economic_order_quantity(
                 annual_demand=annual_demand,
                 ordering_cost=50.0,
-                holding_cost_per_unit=item['unit_price'] * 0.25
+                holding_cost_per_unit=unit_price * 0.25
             )
             
             # Determine if order is needed
@@ -648,7 +651,7 @@ async def get_purchase_order_suggestions(db=Depends(get_db)):
                 
                 # Suggested order quantity (use EOQ)
                 suggested_qty = eoq_data['eoq']
-                estimated_cost = suggested_qty * item['unit_price']
+                estimated_cost = suggested_qty * unit_price
                 
                 suggestions.append(PurchaseOrderSuggestion(
                     sku=item['sku'],
