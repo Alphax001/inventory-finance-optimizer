@@ -26,6 +26,26 @@ from backend.services.inventory_optimization import (
 # Database connection pool
 db_pool = None
 
+# In-memory cache for analysis results
+analysis_cache = {
+    'data': None,
+    'timestamp': None,
+    'ttl': 300  # Cache for 5 minutes
+}
+
+def get_cached_analysis():
+    """Get cached analysis if still valid"""
+    if analysis_cache['data'] and analysis_cache['timestamp']:
+        age = (datetime.now() - analysis_cache['timestamp']).total_seconds()
+        if age < analysis_cache['ttl']:
+            return analysis_cache['data']
+    return None
+
+def set_cached_analysis(data):
+    """Store analysis in cache"""
+    analysis_cache['data'] = data
+    analysis_cache['timestamp'] = datetime.now()
+
 # Database configuration
 DATABASE_CONFIG = {
     "host": os.getenv("DB_HOST", "localhost"),
@@ -821,11 +841,18 @@ async def get_analysis_results(db=Depends(get_db)):
         raise HTTPException(status_code=500, detail=f"Error fetching results: {str(e)}")
 
 @app.get("/api/run-analysis-sync", response_model=ComprehensiveAnalysisResponse)
-async def run_comprehensive_analysis_sync(db=Depends(get_db)):
+async def run_comprehensive_analysis_sync(db=Depends(get_db), force_refresh: bool = False):
     """
-    DEPRECATED: Synchronous version of analysis (for testing/debugging only).
-    Use /api/run-analysis instead for production.
+    Synchronous comprehensive analysis with caching.
+    Set force_refresh=true to bypass cache.
     """
+    # Check cache first (unless force refresh requested)
+    if not force_refresh:
+        cached = get_cached_analysis()
+        if cached:
+            print("✅ Returning cached analysis")
+            return cached
+    
     try:
         # 1. Load inventory data
         inventory_query = """
@@ -1038,7 +1065,7 @@ async def run_comprehensive_analysis_sync(db=Depends(get_db)):
             'reorder_needed': len(reorder_suggestions)
         }
         
-        return ComprehensiveAnalysisResponse(
+        response = ComprehensiveAnalysisResponse(
             timestamp=datetime.now(),
             inventory_summary=inventory_summary,
             demand_forecasts=demand_forecasts,
@@ -1048,6 +1075,12 @@ async def run_comprehensive_analysis_sync(db=Depends(get_db)):
             alerts_summary=alerts_summary
         )
         
+        # Store in cache for subsequent requests
+        set_cached_analysis(response)
+        print("✅ Analysis cached for 5 minutes")
+        
+        return response
+        
     except HTTPException:
         raise
     except Exception as e:
@@ -1056,3 +1089,79 @@ async def run_comprehensive_analysis_sync(db=Depends(get_db)):
 if __name__ == "__main__":
     import uvicorn
     uvicorn.run(app, host="0.0.0.0", port=8000, reload=True)
+
+# ============ FAST LIGHTWEIGHT ENDPOINTS ============
+
+@app.get("/api/dashboard-summary")
+async def get_dashboard_summary(db=Depends(get_db)):
+    """
+    Fast dashboard summary without heavy ML analysis.
+    Returns inventory counts, values, and basic stats.
+    """
+    try:
+        # Quick inventory summary
+        summary_query = """
+            SELECT 
+                COUNT(*) as total_items,
+                COALESCE(SUM(quantity * unit_price), 0) as total_value,
+                COUNT(DISTINCT category) as category_count,
+                SUM(CASE WHEN quantity <= reorder_level THEN 1 ELSE 0 END) as low_stock,
+                SUM(CASE WHEN quantity = 0 THEN 1 ELSE 0 END) as out_of_stock
+            FROM inventory
+        """
+        summary = await db.fetchrow(summary_query)
+        
+        # Get categories
+        cat_query = "SELECT DISTINCT category FROM inventory ORDER BY category"
+        categories = [row['category'] for row in await db.fetch(cat_query)]
+        
+        # Count expiry risks (items expiring in 30 days)
+        expiry_query = """
+            SELECT COUNT(*) as expiry_count
+            FROM inventory_status
+            WHERE expiry_date <= CURRENT_DATE + INTERVAL '30 days'
+        """
+        expiry_row = await db.fetchrow(expiry_query)
+        expiry_count = expiry_row['expiry_count'] if expiry_row else 0
+        
+        return {
+            'inventory_summary': {
+                'total_items': summary['total_items'],
+                'total_inventory_value': round(float(summary['total_value']), 2),
+                'low_stock_items': summary['low_stock'],
+                'out_of_stock_items': summary['out_of_stock'],
+                'categories': categories
+            },
+            'alerts_summary': {
+                'total_alerts': summary['low_stock'] + expiry_count,
+                'critical_alerts': summary['out_of_stock'],
+                'high_risk_expiry': expiry_count,
+                'reorder_needed': summary['low_stock']
+            }
+        }
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+@app.get("/api/cross-sell-cached")
+async def get_cross_sell_cached():
+    """Return cached cross-sell results without re-running analysis"""
+    cached = get_cached_analysis()
+    if cached:
+        return cached.cross_sell_recommendations
+    return {'status': 'no_cache', 'message': 'Run analysis first to see cross-sell data'}
+
+@app.get("/api/forecasts-cached")
+async def get_forecasts_cached():
+    """Return cached forecast results without re-running analysis"""
+    cached = get_cached_analysis()
+    if cached:
+        return cached.demand_forecasts
+    return []
+
+@app.get("/api/expiry-risks-cached")
+async def get_expiry_risks_cached():
+    """Return cached expiry risk results"""
+    cached = get_cached_analysis()
+    if cached:
+        return cached.expiry_risks
+    return []
