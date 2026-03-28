@@ -30,7 +30,7 @@ db_pool = None
 analysis_cache = {
     'data': None,
     'timestamp': None,
-    'ttl': 300  # Cache for 5 minutes
+    'ttl': 60  # Cache for 1 minute
 }
 
 def get_cached_analysis():
@@ -45,6 +45,11 @@ def set_cached_analysis(data):
     """Store analysis in cache"""
     analysis_cache['data'] = data
     analysis_cache['timestamp'] = datetime.now()
+
+def invalidate_analysis_cache():
+    """Invalidate analysis cache when source data changes"""
+    analysis_cache['data'] = None
+    analysis_cache['timestamp'] = None
 
 # Database configuration
 DATABASE_CONFIG = {
@@ -273,11 +278,15 @@ async def upload_sales_csv(file: UploadFile = File(...), db=Depends(get_db)):
                     # SKU might not exist in inventory - skip or log
                     continue
         
+        if rows_inserted > 0:
+            invalidate_analysis_cache()
+
         return UploadResponse(
             message="Sales data uploaded successfully",
             rows_processed=rows_inserted,
             validation_errors=None
         )
+        
         
     except pd.errors.EmptyDataError:
         raise HTTPException(status_code=400, detail="CSV file is empty")
@@ -386,6 +395,9 @@ async def upload_inventory_csv(file: UploadFile = File(...), db=Depends(get_db))
                 except Exception as e:
                     continue
         
+        if rows_processed > 0:
+            invalidate_analysis_cache()
+
         return UploadResponse(
             message="Inventory status updated successfully",
             rows_processed=rows_processed,
@@ -425,6 +437,7 @@ async def create_inventory_item(item: InventoryItem, db=Depends(get_db)):
             query, item.name, item.sku, item.category, item.quantity, 
             item.unit_price, item.reorder_level, item.supplier
         )
+        invalidate_analysis_cache()
         return dict(row)
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Database error: {str(e)}")
@@ -465,6 +478,7 @@ async def update_inventory_item(item_id: int, item: InventoryItem, db=Depends(ge
         )
         if not row:
             raise HTTPException(status_code=404, detail="Item not found")
+        invalidate_analysis_cache()
         return dict(row)
     except HTTPException:
         raise
@@ -479,6 +493,7 @@ async def delete_inventory_item(item_id: int, db=Depends(get_db)):
         row = await db.fetchrow(query, item_id)
         if not row:
             raise HTTPException(status_code=404, detail="Item not found")
+        invalidate_analysis_cache()
         return {"message": "Item deleted successfully", "id": item_id}
     except HTTPException:
         raise
@@ -514,6 +529,18 @@ async def get_alerts(db=Depends(get_db)):
                     current_quantity=item['quantity'],
                     recommended_action="Create purchase order immediately" if item['quantity'] == 0 else "Reorder soon"
                 ))
+
+            # Alert 1b: Near reorder threshold (early warning)
+            elif item['quantity'] <= int(item['reorder_level'] * 1.2):
+                alerts.append(Alert(
+                    alert_type="near_reorder",
+                    severity="low",
+                    sku=item['sku'],
+                    item_name=item['name'],
+                    message=f"Stock level ({item['quantity']}) is approaching reorder point ({item['reorder_level']})",
+                    current_quantity=item['quantity'],
+                    recommended_action="Monitor demand and plan next replenishment"
+                ))
             
             # Alert 2: Out of stock
             if item['quantity'] == 0:
@@ -538,6 +565,49 @@ async def get_alerts(db=Depends(get_db)):
                     current_quantity=item['quantity'],
                     recommended_action="Consider reducing future orders or running promotion"
                 ))
+
+        # Alert 4: Expiry risk alerts from inventory_status
+        expiry_query = """
+            SELECT i.sku, i.name, i.quantity, s.expiry_date,
+                   (s.expiry_date - CURRENT_DATE) AS days_to_expiry
+            FROM inventory_status s
+            JOIN inventory i ON i.sku = s.sku
+            WHERE s.expiry_date IS NOT NULL
+              AND s.expiry_date <= CURRENT_DATE + INTERVAL '45 days'
+            ORDER BY s.expiry_date ASC
+        """
+        expiry_rows = await db.fetch(expiry_query)
+
+        for row in expiry_rows:
+            raw_days = row['days_to_expiry']
+            if raw_days is None:
+                days_to_expiry = None
+            elif isinstance(raw_days, int):
+                days_to_expiry = raw_days
+            else:
+                days_to_expiry = raw_days.days
+            if days_to_expiry is None:
+                continue
+
+            if days_to_expiry <= 7:
+                severity = "critical"
+                action = "Prioritize clearance sales or immediate redistribution"
+            elif days_to_expiry <= 21:
+                severity = "high"
+                action = "Run promotion and reduce restocking for this SKU"
+            else:
+                severity = "medium"
+                action = "Monitor sell-through and prepare markdown plan"
+
+            alerts.append(Alert(
+                alert_type="expiry_risk",
+                severity=severity,
+                sku=row['sku'],
+                item_name=row['name'],
+                message=f"Product expires in {days_to_expiry} day(s)",
+                current_quantity=row['quantity'],
+                recommended_action=action
+            ))
         
         return alerts
         
@@ -884,33 +954,82 @@ async def run_comprehensive_analysis_sync(db=Depends(get_db), force_refresh: boo
             'categories': list(set(item['category'] for item in inventory_items))
         }
         
-        # 2. Run demand forecasting for each SKU
+        # 2. Run demand forecasting for top SKUs using real sales history
         demand_forecasts = []
-        for item in inventory_items[:5]:  # Limit to first 5 items for demo
-            # Generate sample historical sales data
-            historical_data = pd.DataFrame({
-                'date': pd.date_range(end=datetime.now(), periods=90, freq='D'),
-                'quantity': [25 + (i % 20) + (i // 7) * 3 for i in range(90)]
-            })
-            
+
+        # Choose SKUs with highest sold quantity so chart reflects active products.
+        top_skus_query = """
+            SELECT i.sku, i.name, COALESCE(SUM(s.quantity), 0) AS sold_qty
+            FROM inventory i
+            LEFT JOIN sales_transactions s ON s.sku = i.sku
+            GROUP BY i.sku, i.name
+            ORDER BY sold_qty DESC, i.sku
+            LIMIT 10
+        """
+        top_sku_rows = await db.fetch(top_skus_query)
+
+        for row in top_sku_rows:
+            sku = row['sku']
+            item_name = row['name']
+
+            history_query = """
+                SELECT date, SUM(quantity) AS quantity
+                FROM sales_transactions
+                WHERE sku = $1
+                GROUP BY date
+                ORDER BY date
+            """
+            history_rows = await db.fetch(history_query, sku)
+
+            if history_rows and len(history_rows) >= 2:
+                raw_history = pd.DataFrame([
+                    {'date': r['date'], 'quantity': int(r['quantity'])}
+                    for r in history_rows
+                ])
+
+                # Keep recent history and fill missing dates with zero demand.
+                raw_history['date'] = pd.to_datetime(raw_history['date'])
+                last_date = raw_history['date'].max()
+                start_date = max(raw_history['date'].min(), last_date - pd.Timedelta(days=119))
+
+                dense_dates = pd.DataFrame({
+                    'date': pd.date_range(start=start_date, end=last_date, freq='D')
+                })
+                historical_data = dense_dates.merge(raw_history, on='date', how='left').fillna({'quantity': 0})
+
+                # Clip extreme spikes so averages stay realistic for dashboard consumption.
+                if len(historical_data) >= 7:
+                    q99 = historical_data['quantity'].quantile(0.99)
+                    if pd.notna(q99):
+                        historical_data['quantity'] = historical_data['quantity'].clip(lower=0, upper=q99)
+            else:
+                # Fallback only when SKU has insufficient history.
+                base = max(1, int(row['sold_qty']) // 10)
+                historical_data = pd.DataFrame({
+                    'date': pd.date_range(end=datetime.now(), periods=30, freq='D'),
+                    'quantity': [base + (i % 7) for i in range(30)]
+                })
+
             try:
                 forecast_df = forecast_demand(
                     historical_data=historical_data,
                     periods=30,
-                    sku=item['sku']
+                    sku=sku
                 )
-                
+
                 summary = get_forecast_summary(forecast_df)
-                
+                recent_actual_avg = round(float(historical_data['quantity'].tail(30).mean()), 2)
+                blended_avg = round((summary['avg_predicted_demand'] * 0.7) + (recent_actual_avg * 0.3), 2)
+
                 demand_forecasts.append({
-                    'sku': item['sku'],
-                    'item_name': item['name'],
-                    'avg_predicted_demand': summary['avg_predicted_demand'],
+                    'sku': sku,
+                    'item_name': item_name,
+                    'avg_predicted_demand': blended_avg,
                     'total_predicted_demand': summary['total_predicted_demand'],
                     'forecast_period_days': summary['forecast_period_days']
                 })
             except Exception as e:
-                print(f"Forecast error for {item['sku']}: {e}")
+                print(f"Forecast error for {sku}: {e}")
         
         # 3. Run cross-selling analysis
         # Fetch real transaction data from database grouped by transaction_id

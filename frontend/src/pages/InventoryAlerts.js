@@ -52,6 +52,30 @@ const InventoryAlerts = () => {
     ? alerts 
     : alerts.filter(a => a.alert_type === filterType);
 
+  // Expiry risks can come from either analysis endpoint or alert stream.
+  // Use alert stream as fallback so UI remains consistent with System Alerts.
+  const expiryAlerts = alerts.filter(a => a.alert_type === 'expiry_risk');
+  const expiryFromAlerts = expiryAlerts.map((a) => {
+    const dayMatch = a.message?.match(/(\d+)/);
+    const days = dayMatch ? parseInt(dayMatch[1], 10) : null;
+    const severityToScore = {
+      critical: 90,
+      high: 70,
+      medium: 45,
+      low: 20
+    };
+
+    return {
+      sku: a.sku,
+      item_name: a.item_name,
+      days_until_expiry: days,
+      risk_score: severityToScore[a.severity] || 30,
+      risk_level: a.severity,
+      recommended_action: a.recommended_action
+    };
+  });
+  const displayExpiryRisks = expiryRisks.length > 0 ? expiryRisks : expiryFromAlerts;
+
   // Categorize inventory by stock status
   const lowStockItems = inventory.filter(i => i.quantity <= i.reorder_level);
   const outOfStockItems = inventory.filter(i => i.quantity === 0);
@@ -104,7 +128,7 @@ const InventoryAlerts = () => {
           <Card className="border-info h-100">
             <Card.Body className="text-center">
               <FiClock size={32} className="text-info mb-2" />
-              <h2 className="text-info mb-1">{expiryRisks.length}</h2>
+              <h2 className="text-info mb-1">{displayExpiryRisks.length}</h2>
               <small className="text-muted">Expiry Risk</small>
             </Card.Body>
           </Card>
@@ -135,7 +159,9 @@ const InventoryAlerts = () => {
                 >
                   <option value="all">All Alerts</option>
                   <option value="low_stock">Low Stock</option>
+                  <option value="near_reorder">Near Reorder</option>
                   <option value="out_of_stock">Out of Stock</option>
+                  <option value="expiry_risk">Expiry Risk</option>
                   <option value="overstock">Overstock</option>
                 </Form.Select>
               </div>
@@ -201,8 +227,8 @@ const InventoryAlerts = () => {
             </Tab>
 
             {/* Expiry Risk Tab */}
-            <Tab eventKey="expiry" title={`Expiry Risk (${expiryRisks.length})`}>
-              {expiryRisks.length > 0 ? (
+            <Tab eventKey="expiry" title={`Expiry Risk (${displayExpiryRisks.length})`}>
+              {displayExpiryRisks.length > 0 ? (
                 <Table hover responsive>
                   <thead>
                     <tr>
@@ -215,11 +241,11 @@ const InventoryAlerts = () => {
                     </tr>
                   </thead>
                   <tbody>
-                    {expiryRisks.map((item, index) => (
+                    {displayExpiryRisks.map((item, index) => (
                       <tr key={index}>
                         <td><code>{item.sku}</code></td>
                         <td>{item.item_name}</td>
-                        <td>{item.days_until_expiry} days</td>
+                        <td>{item.days_until_expiry ?? '-'} days</td>
                         <td>
                           <div className="d-flex align-items-center gap-2">
                             <div 
@@ -239,8 +265,9 @@ const InventoryAlerts = () => {
                         </td>
                         <td>
                           <Badge bg={
-                            item.risk_level === 'high' ? 'danger' : 
-                            item.risk_level === 'medium' ? 'warning' : 'success'
+                            String(item.risk_level).toLowerCase() === 'critical' ? 'danger' :
+                            String(item.risk_level).toLowerCase() === 'high' ? 'danger' : 
+                            String(item.risk_level).toLowerCase() === 'medium' ? 'warning' : 'success'
                           }>
                             {item.risk_level}
                           </Badge>

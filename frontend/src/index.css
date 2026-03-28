@@ -62,11 +62,11 @@ body {
   padding: 1rem 0;
 }
 
-.nav-item {
+.sidebar .nav-item {
   margin: 0.25rem 0.75rem;
 }
 
-.nav-link {
+.sidebar .nav-link {
   color: rgba(255, 255, 255, 0.7) !important;
   padding: 0.75rem 1rem !important;
   border-radius: 8px;
@@ -78,17 +78,17 @@ body {
   text-decoration: none;
 }
 
-.nav-link:hover {
+.sidebar .nav-link:hover {
   color: #fff !important;
   background: rgba(255, 255, 255, 0.1);
 }
 
-.nav-link.active {
+.sidebar .nav-link.active {
   color: #fff !important;
   background: var(--primary-color);
 }
 
-.nav-link svg {
+.sidebar .nav-link svg {
   font-size: 1.2rem;
 }
 
@@ -400,11 +400,11 @@ body {
   
   .sidebar-brand h4,
   .sidebar-brand small,
-  .nav-link span {
+  .sidebar .nav-link span {
     display: none;
   }
   
-  .nav-link {
+  .sidebar .nav-link {
     justify-content: center;
     padding: 1rem !important;
   }

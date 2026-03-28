@@ -1,0 +1,11 @@
+sku,product_name,stock,expiry_date,lead_time
+S01-D01,Grocery - Dairy (Store 1),0,2026-03-29,3
+S01-D02,Grocery - Bakery (Store 1),120,2026-04-04,4
+S01-D03,Grocery - Frozen Foods (Store 1),280,2026-04-10,5
+S01-D04,Grocery - Deli (Store 1),1400,2026-04-12,8
+S01-D05,Grocery - Meat (Store 1),260,2026-06-10,6
+S01-D06,Department 6 (Store 1),90,2026-06-25,7
+S01-D07,Grocery - Produce (Store 1),1500,2026-07-01,10
+S01-D08,Department 8 (Store 1),290,2026-04-18,7
+S01-D09,Grocery - Beverages (Store 1),0,2026-04-22,5
+S01-D10,Department 10 (Store 1),500,2026-09-30,7

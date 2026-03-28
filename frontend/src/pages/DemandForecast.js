@@ -10,6 +10,7 @@ const DemandForecast = () => {
   const [inventory, setInventory] = useState([]);
   const [selectedSku, setSelectedSku] = useState('');
   const [forecasts, setForecasts] = useState([]);
+  const [selectedForecastSummary, setSelectedForecastSummary] = useState(null);
   const [error, setError] = useState(null);
 
   useEffect(() => {
@@ -22,9 +23,6 @@ const DemandForecast = () => {
       // Fetch inventory first (fast)
       const inventoryData = await getInventory();
       setInventory(inventoryData);
-      if (inventoryData.length > 0) {
-        setSelectedSku(inventoryData[0].sku);
-      }
       
       // Try cached forecasts first
       let forecastData = await getForecastsCached();
@@ -34,6 +32,13 @@ const DemandForecast = () => {
         forecastData = analysis.demand_forecasts || [];
       }
       setForecasts(forecastData);
+
+      // Prefer a SKU that already has a computed forecast to avoid empty summary.
+      if (forecastData.length > 0) {
+        setSelectedSku(forecastData[0].sku);
+      } else if (inventoryData.length > 0) {
+        setSelectedSku(inventoryData[0].sku);
+      }
     } catch (err) {
       setError('Failed to load data');
       console.error(err);
@@ -45,6 +50,42 @@ const DemandForecast = () => {
   const handleSkuChange = async (sku) => {
     setSelectedSku(sku);
   };
+
+  useEffect(() => {
+    const loadSelectedSkuForecast = async () => {
+      if (!selectedSku) {
+        setSelectedForecastSummary(null);
+        return;
+      }
+
+      const existing = forecasts.find(f => f.sku === selectedSku);
+      if (existing) {
+        setSelectedForecastSummary(existing);
+        return;
+      }
+
+      // Fallback for SKUs outside top-list: fetch per-SKU forecast from backend.
+      try {
+        const detail = await getForecast(selectedSku, 30);
+        if (detail?.summary) {
+          setSelectedForecastSummary({
+            sku: selectedSku,
+            item_name: detail.item_name,
+            avg_predicted_demand: detail.summary.avg_predicted_demand,
+            total_predicted_demand: detail.summary.total_predicted_demand,
+            forecast_period_days: detail.summary.forecast_period_days
+          });
+        } else {
+          setSelectedForecastSummary(null);
+        }
+      } catch (err) {
+        console.error('SKU forecast fallback error:', err);
+        setSelectedForecastSummary(null);
+      }
+    };
+
+    loadSelectedSkuForecast();
+  }, [selectedSku, forecasts]);
 
   // Generate sample forecast chart data
   const generateChartData = () => {
@@ -71,7 +112,7 @@ const DemandForecast = () => {
   }
 
   const selectedItem = inventory.find(i => i.sku === selectedSku);
-  const itemForecast = forecasts?.find(f => f.sku === selectedSku);
+  const itemForecast = selectedForecastSummary || forecasts?.find(f => f.sku === selectedSku);
 
   return (
     <div>
