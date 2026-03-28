@@ -1,6 +1,7 @@
 from fastapi import FastAPI, HTTPException, Depends, UploadFile, File, BackgroundTasks
 from fastapi.middleware.cors import CORSMiddleware
-from pydantic import BaseModel
+from fastapi.responses import HTMLResponse
+from pydantic import BaseModel, EmailStr
 from typing import List, Optional, Dict
 from datetime import datetime, timedelta, date
 import asyncpg
@@ -21,6 +22,12 @@ from backend.services.inventory_optimization import (
     calculate_expiry_risk_score,
     calculate_economic_order_quantity,
     batch_expiry_risk_analysis
+)
+from backend.services.email_service import (
+    send_inventory_alerts_email,
+    get_email_preview_html,
+    runtime_email_settings,
+    EmailConfig
 )
 
 # Database connection pool
@@ -154,6 +161,37 @@ class UploadResponse(BaseModel):
 class AnalysisStatusResponse(BaseModel):
     message: str
     status: str
+
+# Email-related models
+class EmailSettingsRequest(BaseModel):
+    smtp_host: Optional[str] = None
+    smtp_port: Optional[int] = None
+    smtp_username: Optional[str] = None
+    smtp_password: Optional[str] = None
+    from_email: Optional[str] = None
+    from_name: Optional[str] = None
+    enabled: Optional[bool] = None
+
+class EmailSettingsResponse(BaseModel):
+    smtp_host: str
+    smtp_port: int
+    from_email: str
+    from_name: str
+    enabled: bool
+    is_configured: bool
+
+class SendEmailRequest(BaseModel):
+    recipient_email: str
+    alert_types: Optional[List[str]] = None  # Filter: ['expiry_risk', 'low_stock', 'out_of_stock']
+    severity_filter: Optional[List[str]] = None  # Filter: ['critical', 'high', 'medium', 'low']
+
+class SendEmailResponse(BaseModel):
+    success: bool
+    message: str
+    alerts_sent: Optional[int] = None
+
+class TestEmailRequest(BaseModel):
+    recipient_email: str
 
 # Dependency to get database connection
 async def get_db():
@@ -1287,3 +1325,379 @@ async def get_expiry_risks_cached():
     if cached:
         return cached.expiry_risks
     return []
+
+
+# ============================================================================
+# EMAIL NOTIFICATION ENDPOINTS
+# ============================================================================
+
+@app.get("/api/email/settings", response_model=EmailSettingsResponse)
+async def get_email_settings():
+    """Get current email configuration (passwords are not returned)"""
+    is_configured = bool(
+        runtime_email_settings.smtp_username and 
+        runtime_email_settings.smtp_password and 
+        runtime_email_settings.from_email
+    )
+    
+    return EmailSettingsResponse(
+        smtp_host=runtime_email_settings.smtp_host,
+        smtp_port=runtime_email_settings.smtp_port,
+        from_email=runtime_email_settings.from_email or "",
+        from_name=runtime_email_settings.from_name,
+        enabled=runtime_email_settings.enabled,
+        is_configured=is_configured
+    )
+
+
+@app.put("/api/email/settings", response_model=EmailSettingsResponse)
+async def update_email_settings(settings: EmailSettingsRequest):
+    """Update email configuration settings"""
+    if settings.smtp_host is not None:
+        runtime_email_settings.smtp_host = settings.smtp_host
+    if settings.smtp_port is not None:
+        runtime_email_settings.smtp_port = settings.smtp_port
+    if settings.smtp_username is not None:
+        runtime_email_settings.smtp_username = settings.smtp_username
+    if settings.smtp_password is not None:
+        runtime_email_settings.smtp_password = settings.smtp_password
+    if settings.from_email is not None:
+        runtime_email_settings.from_email = settings.from_email
+    if settings.from_name is not None:
+        runtime_email_settings.from_name = settings.from_name
+    if settings.enabled is not None:
+        runtime_email_settings.enabled = settings.enabled
+    
+    is_configured = bool(
+        runtime_email_settings.smtp_username and 
+        runtime_email_settings.smtp_password and 
+        runtime_email_settings.from_email
+    )
+    
+    return EmailSettingsResponse(
+        smtp_host=runtime_email_settings.smtp_host,
+        smtp_port=runtime_email_settings.smtp_port,
+        from_email=runtime_email_settings.from_email or "",
+        from_name=runtime_email_settings.from_name,
+        enabled=runtime_email_settings.enabled,
+        is_configured=is_configured
+    )
+
+
+@app.post("/api/email/send-alerts", response_model=SendEmailResponse)
+async def send_alert_email(request: SendEmailRequest, db=Depends(get_db)):
+    """
+    Send inventory alerts via email with professional HTML template.
+    Optionally filter by alert_types or severity levels.
+    """
+    try:
+        # Get all current alerts
+        query = """
+            SELECT id, name, sku, category, quantity, unit_price, 
+                   reorder_level, supplier, created_at, updated_at
+            FROM inventory
+            ORDER BY quantity ASC
+        """
+        rows = await db.fetch(query)
+        
+        alerts = []
+        
+        for row in rows:
+            item = dict(row)
+            
+            # Low stock alert
+            if item['quantity'] <= item['reorder_level']:
+                alerts.append({
+                    'alert_type': 'low_stock',
+                    'severity': 'high' if item['quantity'] == 0 else 'medium',
+                    'sku': item['sku'],
+                    'item_name': item['name'],
+                    'message': f"Stock level ({item['quantity']}) is at or below reorder point ({item['reorder_level']})",
+                    'current_quantity': item['quantity'],
+                    'reorder_level': item['reorder_level'],
+                    'recommended_action': "Create purchase order immediately" if item['quantity'] == 0 else "Reorder soon"
+                })
+            
+            # Near reorder threshold
+            elif item['quantity'] <= int(item['reorder_level'] * 1.2):
+                alerts.append({
+                    'alert_type': 'near_reorder',
+                    'severity': 'low',
+                    'sku': item['sku'],
+                    'item_name': item['name'],
+                    'message': f"Stock level ({item['quantity']}) is approaching reorder point ({item['reorder_level']})",
+                    'current_quantity': item['quantity'],
+                    'reorder_level': item['reorder_level'],
+                    'recommended_action': "Monitor demand and plan next replenishment"
+                })
+            
+            # Out of stock
+            if item['quantity'] == 0:
+                alerts.append({
+                    'alert_type': 'out_of_stock',
+                    'severity': 'critical',
+                    'sku': item['sku'],
+                    'item_name': item['name'],
+                    'message': "Item is completely out of stock",
+                    'current_quantity': 0,
+                    'reorder_level': item['reorder_level'],
+                    'recommended_action': "URGENT: Place emergency order"
+                })
+        
+        # Expiry risk alerts
+        expiry_query = """
+            SELECT i.sku, i.name, i.quantity, i.reorder_level, s.expiry_date,
+                   (s.expiry_date - CURRENT_DATE) AS days_to_expiry
+            FROM inventory_status s
+            JOIN inventory i ON i.sku = s.sku
+            WHERE s.expiry_date IS NOT NULL
+              AND s.expiry_date <= CURRENT_DATE + INTERVAL '45 days'
+            ORDER BY s.expiry_date ASC
+        """
+        expiry_rows = await db.fetch(expiry_query)
+        
+        for row in expiry_rows:
+            raw_days = row['days_to_expiry']
+            if raw_days is None:
+                continue
+            days_to_expiry = raw_days if isinstance(raw_days, int) else raw_days.days
+            if days_to_expiry is None:
+                continue
+            
+            if days_to_expiry <= 7:
+                severity = "critical"
+                action = "Prioritize clearance sales or immediate redistribution"
+            elif days_to_expiry <= 21:
+                severity = "high"
+                action = "Run promotion and reduce restocking for this SKU"
+            else:
+                severity = "medium"
+                action = "Monitor sell-through and prepare markdown plan"
+            
+            alerts.append({
+                'alert_type': 'expiry_risk',
+                'severity': severity,
+                'sku': row['sku'],
+                'item_name': row['name'],
+                'message': f"Product expires in {days_to_expiry} day(s)",
+                'current_quantity': row['quantity'],
+                'reorder_level': row.get('reorder_level', 0),
+                'days_to_expiry': days_to_expiry,
+                'recommended_action': action
+            })
+        
+        # Apply filters if provided
+        if request.alert_types:
+            alerts = [a for a in alerts if a['alert_type'] in request.alert_types]
+        
+        if request.severity_filter:
+            alerts = [a for a in alerts if a['severity'] in request.severity_filter]
+        
+        if not alerts:
+            return SendEmailResponse(
+                success=False,
+                message="No alerts matching the specified criteria to send",
+                alerts_sent=0
+            )
+        
+        # Send the email
+        config = runtime_email_settings.to_config()
+        result = await send_inventory_alerts_email(
+            alerts=alerts,
+            recipient_email=request.recipient_email,
+            config=config
+        )
+        
+        return SendEmailResponse(
+            success=result['success'],
+            message=result['message'],
+            alerts_sent=len(alerts) if result['success'] else 0
+        )
+        
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Error sending email: {str(e)}")
+
+
+@app.post("/api/email/test", response_model=SendEmailResponse)
+async def send_test_email(request: TestEmailRequest):
+    """Send a test email to verify configuration"""
+    # Create sample test alerts
+    test_alerts = [
+        {
+            'alert_type': 'expiry_risk',
+            'severity': 'critical',
+            'sku': 'TEST-001',
+            'item_name': 'Sample Product A (Test)',
+            'message': 'Product expires in 5 day(s)',
+            'current_quantity': 50,
+            'days_to_expiry': 5,
+            'recommended_action': 'This is a TEST email - no action required'
+        },
+        {
+            'alert_type': 'low_stock',
+            'severity': 'high',
+            'sku': 'TEST-002',
+            'item_name': 'Sample Product B (Test)',
+            'message': 'Stock level (8) is below reorder point (15)',
+            'current_quantity': 8,
+            'reorder_level': 15,
+            'recommended_action': 'This is a TEST email - no action required'
+        },
+        {
+            'alert_type': 'out_of_stock',
+            'severity': 'critical',
+            'sku': 'TEST-003',
+            'item_name': 'Sample Product C (Test)',
+            'message': 'Item is completely out of stock',
+            'current_quantity': 0,
+            'reorder_level': 10,
+            'recommended_action': 'This is a TEST email - no action required'
+        }
+    ]
+    
+    config = runtime_email_settings.to_config()
+    result = await send_inventory_alerts_email(
+        alerts=test_alerts,
+        recipient_email=request.recipient_email,
+        config=config
+    )
+    
+    return SendEmailResponse(
+        success=result['success'],
+        message=result['message'],
+        alerts_sent=3 if result['success'] else 0
+    )
+
+
+@app.get("/api/email/preview", response_class=HTMLResponse)
+async def preview_alert_email(db=Depends(get_db)):
+    """
+    Preview the email template with current alerts (returns HTML).
+    Useful for testing the email layout without actually sending.
+    """
+    try:
+        # Get current alerts (similar to send_alert_email)
+        query = """
+            SELECT id, name, sku, category, quantity, unit_price, 
+                   reorder_level, supplier
+            FROM inventory
+            WHERE quantity <= reorder_level * 1.2
+            ORDER BY quantity ASC
+            LIMIT 10
+        """
+        rows = await db.fetch(query)
+        
+        alerts = []
+        for row in rows:
+            item = dict(row)
+            if item['quantity'] == 0:
+                alerts.append({
+                    'alert_type': 'out_of_stock',
+                    'severity': 'critical',
+                    'sku': item['sku'],
+                    'item_name': item['name'],
+                    'message': "Item is completely out of stock",
+                    'current_quantity': 0,
+                    'reorder_level': item['reorder_level'],
+                    'recommended_action': "URGENT: Place emergency order"
+                })
+            elif item['quantity'] <= item['reorder_level']:
+                alerts.append({
+                    'alert_type': 'low_stock',
+                    'severity': 'high' if item['quantity'] <= item['reorder_level'] * 0.5 else 'medium',
+                    'sku': item['sku'],
+                    'item_name': item['name'],
+                    'message': f"Stock level ({item['quantity']}) is at or below reorder point ({item['reorder_level']})",
+                    'current_quantity': item['quantity'],
+                    'reorder_level': item['reorder_level'],
+                    'recommended_action': "Create purchase order soon"
+                })
+        
+        # Add expiry alerts
+        expiry_query = """
+            SELECT i.sku, i.name, i.quantity, i.reorder_level, s.expiry_date,
+                   (s.expiry_date - CURRENT_DATE) AS days_to_expiry
+            FROM inventory_status s
+            JOIN inventory i ON i.sku = s.sku
+            WHERE s.expiry_date IS NOT NULL
+              AND s.expiry_date <= CURRENT_DATE + INTERVAL '45 days'
+            ORDER BY s.expiry_date ASC
+            LIMIT 5
+        """
+        expiry_rows = await db.fetch(expiry_query)
+        
+        for row in expiry_rows:
+            raw_days = row['days_to_expiry']
+            if raw_days is None:
+                continue
+            days_to_expiry = raw_days if isinstance(raw_days, int) else raw_days.days
+            
+            severity = "critical" if days_to_expiry <= 7 else ("high" if days_to_expiry <= 21 else "medium")
+            
+            alerts.append({
+                'alert_type': 'expiry_risk',
+                'severity': severity,
+                'sku': row['sku'],
+                'item_name': row['name'],
+                'message': f"Product expires in {days_to_expiry} day(s)",
+                'current_quantity': row['quantity'],
+                'days_to_expiry': days_to_expiry,
+                'recommended_action': "Review expiry management options"
+            })
+        
+        # If no real alerts, use sample data
+        if not alerts:
+            alerts = [
+                {
+                    'alert_type': 'expiry_risk',
+                    'severity': 'critical',
+                    'sku': 'SAMPLE-001',
+                    'item_name': 'Sample Expiring Product',
+                    'message': 'Product expires in 3 day(s)',
+                    'current_quantity': 25,
+                    'days_to_expiry': 3,
+                    'recommended_action': 'Prioritize clearance sales'
+                },
+                {
+                    'alert_type': 'low_stock',
+                    'severity': 'high',
+                    'sku': 'SAMPLE-002',
+                    'item_name': 'Sample Low Stock Product',
+                    'message': 'Stock level (5) is below reorder point (20)',
+                    'current_quantity': 5,
+                    'reorder_level': 20,
+                    'recommended_action': 'Create purchase order'
+                },
+                {
+                    'alert_type': 'out_of_stock',
+                    'severity': 'critical',
+                    'sku': 'SAMPLE-003',
+                    'item_name': 'Sample Out of Stock Product',
+                    'message': 'Item is completely out of stock',
+                    'current_quantity': 0,
+                    'reorder_level': 15,
+                    'recommended_action': 'URGENT: Place emergency order'
+                }
+            ]
+        
+        # Generate preview HTML
+        html_content = get_email_preview_html(alerts)
+        return HTMLResponse(content=html_content)
+        
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Error generating preview: {str(e)}")
+
+
+@app.post("/api/email/send-expiry-alerts", response_model=SendEmailResponse)
+async def send_expiry_alerts_only(request: SendEmailRequest, db=Depends(get_db)):
+    """Send only near-expiry stock alerts via email"""
+    request.alert_types = ['expiry_risk']
+    return await send_alert_email(request, db)
+
+
+@app.post("/api/email/send-reorder-alerts", response_model=SendEmailResponse)
+async def send_reorder_alerts_only(request: SendEmailRequest, db=Depends(get_db)):
+    """Send only low stock and reorder alerts via email"""
+    request.alert_types = ['low_stock', 'near_reorder', 'out_of_stock']
+    return await send_alert_email(request, db)
+

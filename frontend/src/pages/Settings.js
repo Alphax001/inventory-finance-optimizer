@@ -1,9 +1,14 @@
-import React, { useState } from 'react';
-import { Row, Col, Card, Form, Button, Alert, Tab, Tabs } from 'react-bootstrap';
-import { FiSettings, FiSave, FiRefreshCw, FiDatabase, FiMail, FiClock } from 'react-icons/fi';
+import React, { useState, useEffect } from 'react';
+import { Row, Col, Card, Form, Button, Alert, Tab, Tabs, Modal, Spinner } from 'react-bootstrap';
+import { FiSettings, FiSave, FiRefreshCw, FiDatabase, FiMail, FiClock, FiSend, FiEye, FiCheck, FiX } from 'react-icons/fi';
+import { getEmailSettings, updateEmailSettings, sendTestEmail, sendAlertEmail, sendExpiryAlertsEmail, sendReorderAlertsEmail } from '../services/api';
 
 const Settings = () => {
   const [saved, setSaved] = useState(false);
+  const [loading, setLoading] = useState(false);
+  const [emailStatus, setEmailStatus] = useState({ show: false, success: false, message: '' });
+  const [showPreview, setShowPreview] = useState(false);
+  const [previewHtml, setPreviewHtml] = useState('');
   const [settings, setSettings] = useState({
     // Inventory Settings
     defaultLeadTime: 7,
@@ -17,10 +22,17 @@ const Settings = () => {
     minSupport: 0.15,
     minConfidence: 0.4,
     
-    // Email Settings
-    emailNotifications: true,
+    // Email Settings (from backend)
+    emailNotifications: false,
     emailAddress: '',
     alertFrequency: 'daily',
+    smtpHost: 'smtp.gmail.com',
+    smtpPort: 587,
+    smtpUsername: '',
+    smtpPassword: '',
+    fromEmail: '',
+    fromName: 'Inventory Alert System',
+    emailConfigured: false,
     
     // System Settings
     autoRefresh: true,
@@ -29,16 +41,72 @@ const Settings = () => {
     timezone: 'America/New_York'
   });
 
+  // Load email settings from backend on component mount
+  useEffect(() => {
+    const loadEmailSettings = async () => {
+      try {
+        const emailSettings = await getEmailSettings();
+        setSettings(prev => ({
+          ...prev,
+          emailNotifications: emailSettings.enabled,
+          smtpHost: emailSettings.smtp_host,
+          smtpPort: emailSettings.smtp_port,
+          fromEmail: emailSettings.from_email,
+          fromName: emailSettings.from_name,
+          emailConfigured: emailSettings.is_configured
+        }));
+      } catch (error) {
+        console.error('Failed to load email settings:', error);
+      }
+    };
+
+    // Load local settings from localStorage
+    const savedSettings = localStorage.getItem('appSettings');
+    if (savedSettings) {
+      const parsed = JSON.parse(savedSettings);
+      setSettings(prev => ({ ...prev, ...parsed }));
+    }
+
+    loadEmailSettings();
+  }, []);
+
   const handleChange = (field, value) => {
     setSettings(prev => ({ ...prev, [field]: value }));
     setSaved(false);
   };
 
-  const handleSave = () => {
-    // In production, this would call the API
-    localStorage.setItem('appSettings', JSON.stringify(settings));
-    setSaved(true);
-    setTimeout(() => setSaved(false), 3000);
+  const handleSave = async () => {
+    setLoading(true);
+    try {
+      // Save email settings to backend
+      await updateEmailSettings({
+        smtp_host: settings.smtpHost,
+        smtp_port: settings.smtpPort,
+        smtp_username: settings.smtpUsername,
+        smtp_password: settings.smtpPassword,
+        from_email: settings.fromEmail,
+        from_name: settings.fromName,
+        enabled: settings.emailNotifications
+      });
+
+      // Save other settings to localStorage
+      localStorage.setItem('appSettings', JSON.stringify(settings));
+      
+      setSaved(true);
+      setEmailStatus({ show: true, success: true, message: 'Settings saved successfully!' });
+      setTimeout(() => {
+        setSaved(false);
+        setEmailStatus({ show: false, success: false, message: '' });
+      }, 3000);
+    } catch (error) {
+      setEmailStatus({ 
+        show: true, 
+        success: false, 
+        message: 'Failed to save settings: ' + (error.response?.data?.detail || error.message) 
+      });
+    } finally {
+      setLoading(false);
+    }
   };
 
   const handleReset = () => {
@@ -51,15 +119,99 @@ const Settings = () => {
       forecastDays: 30,
       minSupport: 0.15,
       minConfidence: 0.4,
-      emailNotifications: true,
+      emailNotifications: false,
       emailAddress: '',
       alertFrequency: 'daily',
+      smtpHost: 'smtp.gmail.com',
+      smtpPort: 587,
+      smtpUsername: '',
+      smtpPassword: '',
+      fromEmail: '',
+      fromName: 'Inventory Alert System',
       autoRefresh: true,
       refreshInterval: 5,
       currency: 'USD',
       timezone: 'America/New_York'
     };
     setSettings(defaults);
+  };
+
+  const handleTestEmail = async () => {
+    if (!settings.emailAddress) {
+      setEmailStatus({ show: true, success: false, message: 'Please enter an email address to send test email.' });
+      return;
+    }
+
+    setLoading(true);
+    try {
+      const result = await sendTestEmail(settings.emailAddress);
+      setEmailStatus({ 
+        show: true, 
+        success: result.success, 
+        message: result.message 
+      });
+    } catch (error) {
+      setEmailStatus({ 
+        show: true, 
+        success: false, 
+        message: 'Failed to send test email: ' + (error.response?.data?.detail || error.message) 
+      });
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const handleSendAlerts = async (type) => {
+    if (!settings.emailAddress) {
+      setEmailStatus({ show: true, success: false, message: 'Please enter an email address.' });
+      return;
+    }
+
+    setLoading(true);
+    try {
+      let result;
+      if (type === 'expiry') {
+        result = await sendExpiryAlertsEmail(settings.emailAddress);
+      } else if (type === 'reorder') {
+        result = await sendReorderAlertsEmail(settings.emailAddress);
+      } else {
+        result = await sendAlertEmail(settings.emailAddress);
+      }
+      
+      setEmailStatus({ 
+        show: true, 
+        success: result.success, 
+        message: result.success 
+          ? `${result.alerts_sent} alert(s) sent successfully to ${settings.emailAddress}` 
+          : result.message 
+      });
+    } catch (error) {
+      setEmailStatus({ 
+        show: true, 
+        success: false, 
+        message: 'Failed to send alerts: ' + (error.response?.data?.detail || error.message) 
+      });
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const handlePreviewEmail = async () => {
+    setLoading(true);
+    try {
+      const response = await fetch('http://127.0.0.1:8000/api/email/preview');
+      const html = await response.text();
+      setPreviewHtml(html);
+      setShowPreview(true);
+    } catch (error) {
+      setEmailStatus({ 
+        show: true, 
+        success: false, 
+        message: 'Failed to load preview: ' + error.message 
+      });
+    } finally {
+      setLoading(false);
+    }
   };
 
   return (
@@ -74,15 +226,17 @@ const Settings = () => {
           <Button variant="outline-secondary" onClick={handleReset}>
             <FiRefreshCw className="me-2" /> Reset Defaults
           </Button>
-          <Button variant="primary" onClick={handleSave}>
-            <FiSave className="me-2" /> Save Settings
+          <Button variant="primary" onClick={handleSave} disabled={loading}>
+            {loading ? <Spinner size="sm" className="me-2" /> : <FiSave className="me-2" />}
+            Save Settings
           </Button>
         </div>
       </div>
 
-      {saved && (
-        <Alert variant="success" className="mb-4">
-          Settings saved successfully!
+      {emailStatus.show && (
+        <Alert variant={emailStatus.success ? "success" : "danger"} className="mb-4" dismissible onClose={() => setEmailStatus({ show: false })}>
+          {emailStatus.success ? <FiCheck className="me-2" /> : <FiX className="me-2" />}
+          {emailStatus.message}
         </Alert>
       )}
 
@@ -223,8 +377,22 @@ const Settings = () => {
               </Row>
             </Tab>
 
-            {/* Notification Settings */}
-            <Tab eventKey="notifications" title={<><FiMail className="me-2" /> Notifications</>}>
+            {/* Email Notification Settings */}
+            <Tab eventKey="notifications" title={<><FiMail className="me-2" /> Email Notifications</>}>
+              <Row>
+                <Col md={12}>
+                  <Alert variant="info" className="mb-4">
+                    <strong>Email Notifications:</strong> Send professional HTML alerts for near-expiry stocks and low stock items.
+                    {settings.emailConfigured ? (
+                      <span className="text-success ms-2">✓ Email is configured</span>
+                    ) : (
+                      <span className="text-warning ms-2">⚠ Please configure SMTP settings below</span>
+                    )}
+                  </Alert>
+                </Col>
+              </Row>
+
+              {/* Enable/Disable Toggle */}
               <Row>
                 <Col md={6}>
                   <Form.Group className="mb-4">
@@ -238,17 +406,21 @@ const Settings = () => {
                   </Form.Group>
                 </Col>
               </Row>
+
+              {/* Recipient Email */}
               <Row>
                 <Col md={6}>
                   <Form.Group className="mb-4">
-                    <Form.Label>Email Address</Form.Label>
+                    <Form.Label>Recipient Email Address</Form.Label>
                     <Form.Control
                       type="email"
                       value={settings.emailAddress}
                       onChange={(e) => handleChange('emailAddress', e.target.value)}
                       placeholder="admin@company.com"
-                      disabled={!settings.emailNotifications}
                     />
+                    <Form.Text className="text-muted">
+                      Email address to receive inventory alerts
+                    </Form.Text>
                   </Form.Group>
                 </Col>
                 <Col md={6}>
@@ -257,7 +429,6 @@ const Settings = () => {
                     <Form.Select
                       value={settings.alertFrequency}
                       onChange={(e) => handleChange('alertFrequency', e.target.value)}
-                      disabled={!settings.emailNotifications}
                     >
                       <option value="realtime">Real-time</option>
                       <option value="hourly">Hourly</option>
@@ -267,6 +438,136 @@ const Settings = () => {
                   </Form.Group>
                 </Col>
               </Row>
+
+              {/* SMTP Configuration */}
+              <Card className="mb-4" style={{ backgroundColor: '#f8f9fa' }}>
+                <Card.Header>
+                  <strong>📧 SMTP Configuration</strong>
+                </Card.Header>
+                <Card.Body>
+                  <Row>
+                    <Col md={6}>
+                      <Form.Group className="mb-3">
+                        <Form.Label>SMTP Host</Form.Label>
+                        <Form.Control
+                          type="text"
+                          value={settings.smtpHost}
+                          onChange={(e) => handleChange('smtpHost', e.target.value)}
+                          placeholder="smtp.gmail.com"
+                        />
+                      </Form.Group>
+                    </Col>
+                    <Col md={6}>
+                      <Form.Group className="mb-3">
+                        <Form.Label>SMTP Port</Form.Label>
+                        <Form.Control
+                          type="number"
+                          value={settings.smtpPort}
+                          onChange={(e) => handleChange('smtpPort', parseInt(e.target.value))}
+                          placeholder="587"
+                        />
+                      </Form.Group>
+                    </Col>
+                    <Col md={6}>
+                      <Form.Group className="mb-3">
+                        <Form.Label>SMTP Username</Form.Label>
+                        <Form.Control
+                          type="text"
+                          value={settings.smtpUsername}
+                          onChange={(e) => handleChange('smtpUsername', e.target.value)}
+                          placeholder="your-email@gmail.com"
+                        />
+                      </Form.Group>
+                    </Col>
+                    <Col md={6}>
+                      <Form.Group className="mb-3">
+                        <Form.Label>SMTP Password / App Password</Form.Label>
+                        <Form.Control
+                          type="password"
+                          value={settings.smtpPassword}
+                          onChange={(e) => handleChange('smtpPassword', e.target.value)}
+                          placeholder="••••••••"
+                        />
+                        <Form.Text className="text-muted">
+                          For Gmail, use an App Password (not your regular password)
+                        </Form.Text>
+                      </Form.Group>
+                    </Col>
+                    <Col md={6}>
+                      <Form.Group className="mb-3">
+                        <Form.Label>From Email</Form.Label>
+                        <Form.Control
+                          type="email"
+                          value={settings.fromEmail}
+                          onChange={(e) => handleChange('fromEmail', e.target.value)}
+                          placeholder="alerts@company.com"
+                        />
+                      </Form.Group>
+                    </Col>
+                    <Col md={6}>
+                      <Form.Group className="mb-3">
+                        <Form.Label>From Name</Form.Label>
+                        <Form.Control
+                          type="text"
+                          value={settings.fromName}
+                          onChange={(e) => handleChange('fromName', e.target.value)}
+                          placeholder="Inventory Alert System"
+                        />
+                      </Form.Group>
+                    </Col>
+                  </Row>
+                </Card.Body>
+              </Card>
+
+              {/* Email Actions */}
+              <Card className="mb-4" style={{ backgroundColor: '#e7f5ff' }}>
+                <Card.Header>
+                  <strong>📬 Send Alerts Now</strong>
+                </Card.Header>
+                <Card.Body>
+                  <Row className="align-items-center">
+                    <Col md={12}>
+                      <div className="d-flex flex-wrap gap-2">
+                        <Button 
+                          variant="outline-primary" 
+                          onClick={handlePreviewEmail}
+                          disabled={loading}
+                        >
+                          <FiEye className="me-2" /> Preview Email
+                        </Button>
+                        <Button 
+                          variant="outline-secondary" 
+                          onClick={handleTestEmail}
+                          disabled={loading || !settings.emailAddress}
+                        >
+                          <FiSend className="me-2" /> Send Test Email
+                        </Button>
+                        <Button 
+                          variant="warning" 
+                          onClick={() => handleSendAlerts('expiry')}
+                          disabled={loading || !settings.emailAddress}
+                        >
+                          <FiMail className="me-2" /> Send Expiry Alerts
+                        </Button>
+                        <Button 
+                          variant="danger" 
+                          onClick={() => handleSendAlerts('reorder')}
+                          disabled={loading || !settings.emailAddress}
+                        >
+                          <FiMail className="me-2" /> Send Reorder Alerts
+                        </Button>
+                        <Button 
+                          variant="success" 
+                          onClick={() => handleSendAlerts('all')}
+                          disabled={loading || !settings.emailAddress}
+                        >
+                          <FiSend className="me-2" /> Send All Alerts
+                        </Button>
+                      </div>
+                    </Col>
+                  </Row>
+                </Card.Body>
+              </Card>
             </Tab>
 
             {/* System Settings */}
@@ -373,6 +674,32 @@ const Settings = () => {
           </Row>
         </Card.Body>
       </Card>
+
+      {/* Email Preview Modal */}
+      <Modal show={showPreview} onHide={() => setShowPreview(false)} size="xl">
+        <Modal.Header closeButton>
+          <Modal.Title>📧 Email Preview</Modal.Title>
+        </Modal.Header>
+        <Modal.Body style={{ padding: 0, backgroundColor: '#f5f7fa' }}>
+          <iframe
+            srcDoc={previewHtml}
+            style={{ width: '100%', height: '70vh', border: 'none' }}
+            title="Email Preview"
+          />
+        </Modal.Body>
+        <Modal.Footer>
+          <Button variant="secondary" onClick={() => setShowPreview(false)}>
+            Close
+          </Button>
+          <Button 
+            variant="primary" 
+            onClick={() => { setShowPreview(false); handleSendAlerts('all'); }}
+            disabled={!settings.emailAddress}
+          >
+            <FiSend className="me-2" /> Send This Email
+          </Button>
+        </Modal.Footer>
+      </Modal>
     </div>
   );
 };

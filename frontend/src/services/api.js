@@ -106,4 +106,60 @@ export const getAnalysisResults = async () => {
   return response.data;
 };
 
+// ============================================================================
+// EMAIL NOTIFICATION API
+// ============================================================================
+
+// Get email settings
+export const getEmailSettings = async () => {
+  const response = await api.get('/api/email/settings');
+  return response.data;
+};
+
+// Update email settings
+export const updateEmailSettings = async (settings) => {
+  const response = await api.put('/api/email/settings', settings);
+  return response.data;
+};
+
+// Send alert email
+export const sendAlertEmail = async (recipientEmail, alertTypes = null, severityFilter = null) => {
+  const response = await api.post('/api/email/send-alerts', {
+    recipient_email: recipientEmail,
+    alert_types: alertTypes,
+    severity_filter: severityFilter
+  });
+  return response.data;
+};
+
+// Send test email
+export const sendTestEmail = async (recipientEmail) => {
+  const response = await api.post('/api/email/test', {
+    recipient_email: recipientEmail
+  });
+  return response.data;
+};
+
+// Preview email template (returns HTML)
+export const getEmailPreview = async () => {
+  const response = await api.get('/api/email/preview');
+  return response.data;
+};
+
+// Send only expiry alerts
+export const sendExpiryAlertsEmail = async (recipientEmail) => {
+  const response = await api.post('/api/email/send-expiry-alerts', {
+    recipient_email: recipientEmail
+  });
+  return response.data;
+};
+
+// Send only reorder/low stock alerts
+export const sendReorderAlertsEmail = async (recipientEmail) => {
+  const response = await api.post('/api/email/send-reorder-alerts', {
+    recipient_email: recipientEmail
+  });
+  return response.data;
+};
+
 export default api;

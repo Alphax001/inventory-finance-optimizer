@@ -1,18 +1,31 @@
 import React, { useState, useEffect } from 'react';
-import { Row, Col, Card, Table, Badge, Button, Form, Tab, Tabs } from 'react-bootstrap';
-import { FiAlertTriangle, FiClock, FiPackage, FiRefreshCw, FiFilter } from 'react-icons/fi';
+import { Row, Col, Card, Table, Badge, Button, Form, Tab, Tabs, Alert, Modal, Spinner } from 'react-bootstrap';
+import { FiAlertTriangle, FiClock, FiPackage, FiRefreshCw, FiFilter, FiMail, FiSend } from 'react-icons/fi';
 import LoadingSpinner from '../components/LoadingSpinner';
 import AlertCard from '../components/AlertCard';
-import { getAlerts, getInventory, getExpiryRisksCached, runAnalysisSync } from '../services/api';
+import { getAlerts, getInventory, getExpiryRisksCached, runAnalysisSync, sendAlertEmail, sendExpiryAlertsEmail, sendReorderAlertsEmail } from '../services/api';
 
 const InventoryAlerts = () => {
   const [loading, setLoading] = useState(true);
+  const [sendingEmail, setSendingEmail] = useState(false);
   const [alerts, setAlerts] = useState([]);
   const [inventory, setInventory] = useState([]);
   const [expiryRisks, setExpiryRisks] = useState([]);
   const [filterType, setFilterType] = useState('all');
+  const [emailStatus, setEmailStatus] = useState({ show: false, success: false, message: '' });
+  const [showEmailModal, setShowEmailModal] = useState(false);
+  const [emailAddress, setEmailAddress] = useState('');
+  const [emailType, setEmailType] = useState('all');
 
   useEffect(() => {
+    // Load saved email address from settings
+    const savedSettings = localStorage.getItem('appSettings');
+    if (savedSettings) {
+      const parsed = JSON.parse(savedSettings);
+      if (parsed.emailAddress) {
+        setEmailAddress(parsed.emailAddress);
+      }
+    }
     fetchData();
   }, []);
 
@@ -41,6 +54,47 @@ const InventoryAlerts = () => {
     } finally {
       setLoading(false);
     }
+  };
+
+  const handleSendEmail = async () => {
+    if (!emailAddress) {
+      setEmailStatus({ show: true, success: false, message: 'Please enter an email address.' });
+      return;
+    }
+
+    setSendingEmail(true);
+    try {
+      let result;
+      if (emailType === 'expiry') {
+        result = await sendExpiryAlertsEmail(emailAddress);
+      } else if (emailType === 'reorder') {
+        result = await sendReorderAlertsEmail(emailAddress);
+      } else {
+        result = await sendAlertEmail(emailAddress);
+      }
+      
+      setEmailStatus({ 
+        show: true, 
+        success: result.success, 
+        message: result.success 
+          ? `✅ ${result.alerts_sent} alert(s) sent to ${emailAddress}` 
+          : result.message 
+      });
+      setShowEmailModal(false);
+    } catch (error) {
+      setEmailStatus({ 
+        show: true, 
+        success: false, 
+        message: 'Failed to send: ' + (error.response?.data?.detail || error.message) 
+      });
+    } finally {
+      setSendingEmail(false);
+    }
+  };
+
+  const openEmailModal = (type) => {
+    setEmailType(type);
+    setShowEmailModal(true);
   };
 
   if (loading) {
@@ -99,10 +153,27 @@ const InventoryAlerts = () => {
           <h1>Inventory & Expiry Alerts</h1>
           <p>Monitor stock levels and expiration risks</p>
         </div>
-        <Button variant="primary" onClick={fetchData}>
-          <FiRefreshCw className="me-2" /> Refresh Alerts
-        </Button>
+        <div className="d-flex gap-2">
+          <Button variant="outline-primary" onClick={() => openEmailModal('all')}>
+            <FiMail className="me-2" /> Email Alerts
+          </Button>
+          <Button variant="primary" onClick={fetchData}>
+            <FiRefreshCw className="me-2" /> Refresh Alerts
+          </Button>
+        </div>
       </div>
+
+      {/* Email Status Alert */}
+      {emailStatus.show && (
+        <Alert 
+          variant={emailStatus.success ? "success" : "danger"} 
+          className="mb-4" 
+          dismissible 
+          onClose={() => setEmailStatus({ show: false })}
+        >
+          {emailStatus.message}
+        </Alert>
+      )}
 
       {/* Summary Cards */}
       <Row className="g-4 mb-4">
@@ -150,20 +221,30 @@ const InventoryAlerts = () => {
           <Tabs defaultActiveKey="alerts" className="mb-4">
             {/* System Alerts Tab */}
             <Tab eventKey="alerts" title={`System Alerts (${alerts.length})`}>
-              <div className="mb-3 d-flex gap-2 align-items-center">
-                <FiFilter />
-                <Form.Select 
-                  style={{ width: 200 }}
-                  value={filterType}
-                  onChange={(e) => setFilterType(e.target.value)}
+              <div className="mb-3 d-flex justify-content-between align-items-center">
+                <div className="d-flex gap-2 align-items-center">
+                  <FiFilter />
+                  <Form.Select 
+                    style={{ width: 200 }}
+                    value={filterType}
+                    onChange={(e) => setFilterType(e.target.value)}
+                  >
+                    <option value="all">All Alerts</option>
+                    <option value="low_stock">Low Stock</option>
+                    <option value="near_reorder">Near Reorder</option>
+                    <option value="out_of_stock">Out of Stock</option>
+                    <option value="expiry_risk">Expiry Risk</option>
+                    <option value="overstock">Overstock</option>
+                  </Form.Select>
+                </div>
+                <Button 
+                  size="sm" 
+                  variant="outline-success" 
+                  onClick={() => openEmailModal('all')}
+                  disabled={alerts.length === 0}
                 >
-                  <option value="all">All Alerts</option>
-                  <option value="low_stock">Low Stock</option>
-                  <option value="near_reorder">Near Reorder</option>
-                  <option value="out_of_stock">Out of Stock</option>
-                  <option value="expiry_risk">Expiry Risk</option>
-                  <option value="overstock">Overstock</option>
-                </Form.Select>
+                  <FiSend className="me-1" /> Send {filteredAlerts.length} Alerts via Email
+                </Button>
               </div>
               
               {filteredAlerts.length > 0 ? (
@@ -183,6 +264,16 @@ const InventoryAlerts = () => {
 
             {/* Low Stock Tab */}
             <Tab eventKey="lowstock" title={`Low Stock (${lowStockItems.length})`}>
+              <div className="mb-3 d-flex justify-content-end">
+                <Button 
+                  size="sm" 
+                  variant="outline-danger" 
+                  onClick={() => openEmailModal('reorder')}
+                  disabled={lowStockItems.length === 0}
+                >
+                  <FiMail className="me-1" /> Email Low Stock Report
+                </Button>
+              </div>
               <Table hover responsive>
                 <thead>
                   <tr>
@@ -228,6 +319,16 @@ const InventoryAlerts = () => {
 
             {/* Expiry Risk Tab */}
             <Tab eventKey="expiry" title={`Expiry Risk (${displayExpiryRisks.length})`}>
+              <div className="mb-3 d-flex justify-content-end">
+                <Button 
+                  size="sm" 
+                  variant="outline-warning" 
+                  onClick={() => openEmailModal('expiry')}
+                  disabled={displayExpiryRisks.length === 0}
+                >
+                  <FiMail className="me-1" /> Email Expiry Report
+                </Button>
+              </div>
               {displayExpiryRisks.length > 0 ? (
                 <Table hover responsive>
                   <thead>
@@ -328,6 +429,60 @@ const InventoryAlerts = () => {
           </Tabs>
         </Card.Body>
       </Card>
+
+      {/* Email Modal */}
+      <Modal show={showEmailModal} onHide={() => setShowEmailModal(false)}>
+        <Modal.Header closeButton>
+          <Modal.Title>
+            <FiMail className="me-2" />
+            Send Alert Email
+          </Modal.Title>
+        </Modal.Header>
+        <Modal.Body>
+          <Form.Group className="mb-3">
+            <Form.Label>Recipient Email Address</Form.Label>
+            <Form.Control
+              type="email"
+              value={emailAddress}
+              onChange={(e) => setEmailAddress(e.target.value)}
+              placeholder="recipient@company.com"
+            />
+          </Form.Group>
+          <Form.Group className="mb-3">
+            <Form.Label>Alert Type</Form.Label>
+            <Form.Select 
+              value={emailType} 
+              onChange={(e) => setEmailType(e.target.value)}
+            >
+              <option value="all">All Alerts ({alerts.length} alerts)</option>
+              <option value="expiry">Expiry Alerts Only ({expiryAlerts.length} alerts)</option>
+              <option value="reorder">Reorder/Low Stock Alerts ({lowStockItems.length} items)</option>
+            </Form.Select>
+          </Form.Group>
+          <Alert variant="info" className="mb-0">
+            <small>
+              📧 A professionally designed HTML email will be sent with details of all matching alerts, 
+              including severity levels and recommended actions.
+            </small>
+          </Alert>
+        </Modal.Body>
+        <Modal.Footer>
+          <Button variant="secondary" onClick={() => setShowEmailModal(false)}>
+            Cancel
+          </Button>
+          <Button 
+            variant="primary" 
+            onClick={handleSendEmail}
+            disabled={sendingEmail || !emailAddress}
+          >
+            {sendingEmail ? (
+              <><Spinner size="sm" className="me-2" /> Sending...</>
+            ) : (
+              <><FiSend className="me-2" /> Send Email</>
+            )}
+          </Button>
+        </Modal.Footer>
+      </Modal>
     </div>
   );
 };
