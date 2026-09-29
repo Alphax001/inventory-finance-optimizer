@@ -1,7 +1,7 @@
 import React, { useState, useEffect } from 'react';
 import { Row, Col, Card, Form, Table, Button, Alert, Badge } from 'react-bootstrap';
 import { FiTrendingUp, FiRefreshCw, FiAlertCircle, FiPackage } from 'react-icons/fi';
-import { LineChart, Line, XAxis, YAxis, CartesianGrid, Tooltip, ResponsiveContainer, Area, AreaChart } from 'recharts';
+import { Line, XAxis, YAxis, CartesianGrid, Tooltip, ResponsiveContainer, Area, AreaChart } from 'recharts';
 import LoadingSpinner from '../components/LoadingSpinner';
 import { getInventory, getForecast, getForecastsCached, runAnalysisSync } from '../services/api';
 
@@ -51,20 +51,17 @@ const DemandForecast = () => {
     setSelectedSku(sku);
   };
 
+  const [forecastChartPoints, setForecastChartPoints] = useState([]);
+
   useEffect(() => {
     const loadSelectedSkuForecast = async () => {
       if (!selectedSku) {
         setSelectedForecastSummary(null);
+        setForecastChartPoints([]);
         return;
       }
 
-      const existing = forecasts.find(f => f.sku === selectedSku);
-      if (existing) {
-        setSelectedForecastSummary(existing);
-        return;
-      }
-
-      // Fallback for SKUs outside top-list: fetch per-SKU forecast from backend.
+      // Fetch per-SKU detailed forecast from backend with real data
       try {
         const detail = await getForecast(selectedSku, 30);
         if (detail?.summary) {
@@ -75,19 +72,33 @@ const DemandForecast = () => {
             total_predicted_demand: detail.summary.total_predicted_demand,
             forecast_period_days: detail.summary.forecast_period_days
           });
+        }
+
+        if (detail?.forecast_data && detail.forecast_data.length > 0) {
+          const points = detail.forecast_data.map(pt => ({
+            date: new Date(pt.date).toLocaleDateString('en-US', { month: 'short', day: 'numeric' }),
+            forecast: Math.round(pt.predicted_demand),
+            lower: Math.round(pt.lower_bound),
+            upper: Math.round(pt.upper_bound)
+          }));
+          setForecastChartPoints(points);
         } else {
-          setSelectedForecastSummary(null);
+          setForecastChartPoints(generateChartData());
         }
       } catch (err) {
         console.error('SKU forecast fallback error:', err);
-        setSelectedForecastSummary(null);
+        const existing = forecasts.find(f => f.sku === selectedSku);
+        if (existing) {
+          setSelectedForecastSummary(existing);
+        }
+        setForecastChartPoints(generateChartData());
       }
     };
 
     loadSelectedSkuForecast();
   }, [selectedSku, forecasts]);
 
-  // Generate sample forecast chart data
+  // Generate sample forecast chart data fallback
   const generateChartData = () => {
     const data = [];
     const today = new Date();
@@ -105,7 +116,7 @@ const DemandForecast = () => {
     return data;
   };
 
-  const chartData = generateChartData();
+  const chartData = forecastChartPoints.length > 0 ? forecastChartPoints : generateChartData();
 
   if (loading) {
     return <LoadingSpinner message="Loading forecast data..." />;

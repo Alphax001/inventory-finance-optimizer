@@ -343,37 +343,6 @@ def calculate_expiry_risk_score(
     if avg_daily_demand < 0:
         raise ValueError("Average daily demand cannot be negative")
     
-    # Example 4: Calculate expiry risk score
-    print("\n=== EXPIRY RISK ANALYSIS ===")
-    expiry_risk = calculate_expiry_risk_score(
-        expiry_date=datetime.now() + timedelta(days=5),
-        current_quantity=100,
-        avg_daily_demand=15,
-        shelf_life_days=30
-    )
-    print(f"Risk Score: {expiry_risk['risk_score']} ({expiry_risk['risk_level']})")
-    print(f"Days Until Expiry: {expiry_risk['days_until_expiry']}")
-    print(f"Days to Sell: {expiry_risk['estimated_days_to_sell']}")
-    print(f"Action: {expiry_risk['recommended_action']}")
-    
-    # Example 5: Batch expiry risk analysis
-    print("\n=== BATCH EXPIRY RISK ANALYSIS ===")
-    batch_items = pd.DataFrame({
-        'sku': ['SKU-001', 'SKU-002', 'SKU-003', 'SKU-004'],
-        'expiry_date': [
-            datetime.now() + timedelta(days=2),
-            datetime.now() + timedelta(days=10),
-            datetime.now() + timedelta(days=30),
-            datetime.now() - timedelta(days=1)
-        ],
-        'current_quantity': [50, 100, 75, 20],
-        'avg_daily_demand': [5, 8, 3, 2],
-        'shelf_life_days': [30, 60, 90, 30]
-    })
-    
-    batch_analysis = batch_expiry_risk_analysis(batch_items)
-    print(batch_analysis[['sku', 'risk_score', 'risk_level', 'days_until_expiry', 'recommended_action']].to_string())
-    
     # Use current date if not provided
     if current_date is None:
         current_date = datetime.now()
@@ -595,3 +564,34 @@ if __name__ == "__main__":
     print(f"Optimal Order Quantity: {optimization['eoq_results']['eoq']}")
     print(f"Reorder Point: {optimization['reorder_point_results']['reorder_point']}")
     print(f"Safety Stock: {optimization['reorder_point_results']['safety_stock']}")
+
+    # Example 4: Calculate expiry risk score
+    print("\n=== EXPIRY RISK ANALYSIS ===")
+    expiry_risk = calculate_expiry_risk_score(
+        expiry_date=datetime.now() + timedelta(days=5),
+        current_quantity=100,
+        avg_daily_demand=15,
+        shelf_life_days=30
+    )
+    print(f"Risk Score: {expiry_risk['risk_score']} ({expiry_risk['risk_level']})")
+    print(f"Days Until Expiry: {expiry_risk['days_until_expiry']}")
+    print(f"Days to Sell: {expiry_risk['estimated_days_to_sell']}")
+    print(f"Action: {expiry_risk['recommended_action']}")
+
+    # Example 5: Batch expiry risk analysis
+    print("\n=== BATCH EXPIRY RISK ANALYSIS ===")
+    batch_items = pd.DataFrame({
+        'sku': ['SKU-001', 'SKU-002', 'SKU-003', 'SKU-004'],
+        'expiry_date': [
+            datetime.now() + timedelta(days=2),
+            datetime.now() + timedelta(days=10),
+            datetime.now() + timedelta(days=30),
+            datetime.now() - timedelta(days=1)
+        ],
+        'current_quantity': [50, 100, 75, 20],
+        'avg_daily_demand': [5, 8, 3, 2],
+        'shelf_life_days': [30, 60, 90, 30]
+    })
+    batch_analysis = batch_expiry_risk_analysis(batch_items)
+    print(batch_analysis[['sku', 'risk_score', 'risk_level', 'days_until_expiry', 'recommended_action']].to_string())
+

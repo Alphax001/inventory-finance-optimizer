@@ -226,9 +226,9 @@ const Settings = () => {
           <Button variant="outline-secondary" onClick={handleReset}>
             <FiRefreshCw className="me-2" /> Reset Defaults
           </Button>
-          <Button variant="primary" onClick={handleSave} disabled={loading}>
-            {loading ? <Spinner size="sm" className="me-2" /> : <FiSave className="me-2" />}
-            Save Settings
+          <Button variant={saved ? "success" : "primary"} onClick={handleSave} disabled={loading}>
+            {loading ? <Spinner size="sm" className="me-2" /> : saved ? <FiCheck className="me-2" /> : <FiSave className="me-2" />}
+            {saved ? 'Saved!' : 'Save Settings'}
           </Button>
         </div>
       </div>

@@ -135,15 +135,6 @@ const InventoryAlerts = () => {
   const outOfStockItems = inventory.filter(i => i.quantity === 0);
   const healthyItems = inventory.filter(i => i.quantity > i.reorder_level * 2);
 
-  const getSeverityBadge = (severity) => {
-    const variants = {
-      critical: 'danger',
-      high: 'danger',
-      medium: 'warning',
-      low: 'success'
-    };
-    return <Badge bg={variants[severity] || 'secondary'}>{severity}</Badge>;
-  };
 
   return (
     <div>

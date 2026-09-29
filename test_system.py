@@ -6,6 +6,10 @@ Verifies all main functions are working correctly.
 import sys
 import os
 
+# Ensure UTF-8 output encoding on Windows consoles
+if hasattr(sys.stdout, 'reconfigure'):
+    sys.stdout.reconfigure(encoding='utf-8')
+
 # Add the project to path
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
@@ -106,7 +110,8 @@ def test_forecast_service():
         
         if forecast_result is not None and len(forecast_result) > 0:
             print(f"✅ Forecast generated: {len(forecast_result)} days predicted")
-            print(f"   Sample forecast: Day 1 = {forecast_result.iloc[0]['yhat']:.1f} units")
+            val = forecast_result.iloc[0].get('predicted_demand', forecast_result.iloc[0].get('yhat'))
+            print(f"   Sample forecast: Day 1 = {val:.1f} units")
             return True
         else:
             print("❌ Forecast returned empty result")
@@ -137,7 +142,8 @@ def test_inventory_optimization():
             lead_time_days=7,
             safety_stock=20.0
         )
-        print(f"✅ Reorder point calculated: {reorder:.1f} units")
+        rop_val = reorder['reorder_point'] if isinstance(reorder, dict) else reorder
+        print(f"✅ Reorder point calculated: {rop_val:.1f} units")
         
         # Test EOQ calculation
         eoq = calculate_economic_order_quantity(
@@ -145,7 +151,8 @@ def test_inventory_optimization():
             ordering_cost=50.0,
             holding_cost_per_unit=2.0
         )
-        print(f"✅ EOQ calculated: {eoq:.1f} units")
+        eoq_val = eoq['eoq'] if isinstance(eoq, dict) else eoq
+        print(f"✅ EOQ calculated: {eoq_val:.1f} units")
         
         # Test expiry risk score
         expiry_date = datetime.now() + timedelta(days=10)

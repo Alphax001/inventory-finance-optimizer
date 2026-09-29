@@ -8,10 +8,10 @@ import {
   FiRefreshCw,
   FiTrendingUp
 } from 'react-icons/fi';
-import { LineChart, Line, XAxis, YAxis, CartesianGrid, Tooltip, ResponsiveContainer, BarChart, Bar } from 'recharts';
+import { XAxis, YAxis, CartesianGrid, Tooltip, ResponsiveContainer, BarChart, Bar } from 'recharts';
 import KPICard from '../components/KPICard';
 import LoadingSpinner from '../components/LoadingSpinner';
-import { getDashboardSummary, runAnalysisSync, getAlerts, getCrossSellingCached } from '../services/api';
+import { getDashboardSummary, runAnalysisSync, getAlerts } from '../services/api';
 
 const Dashboard = () => {
   const [loading, setLoading] = useState(true);
@@ -96,10 +96,6 @@ const Dashboard = () => {
     total: Math.round(f.total_predicted_demand / 100)
   })) || [];
 
-  const categoryData = inventory_summary?.categories?.slice(0, 6).map((cat, i) => ({
-    name: cat,
-    value: Math.floor(Math.random() * 50) + 10
-  })) || [];
 
   return (
     <div>
@@ -160,18 +156,29 @@ const Dashboard = () => {
           <Card>
             <Card.Header className="d-flex justify-content-between align-items-center">
               <span><FiTrendingUp className="me-2" /> Demand Forecast (Top 10 SKUs)</span>
+              {!analysisData && <small className="text-muted">Loading forecast data...</small>}
             </Card.Header>
             <Card.Body>
               <div style={{ height: 300 }}>
-                <ResponsiveContainer width="100%" height="100%">
-                  <BarChart data={forecastChartData}>
-                    <CartesianGrid strokeDasharray="3 3" stroke="#e2e8f0" />
-                    <XAxis dataKey="name" tick={{ fontSize: 12 }} />
-                    <YAxis tick={{ fontSize: 12 }} />
-                    <Tooltip />
-                    <Bar dataKey="demand" fill="#2563eb" name="Avg Daily Demand" radius={[4, 4, 0, 0]} />
-                  </BarChart>
-                </ResponsiveContainer>
+                {forecastChartData.length > 0 ? (
+                  <ResponsiveContainer width="100%" height="100%">
+                    <BarChart data={forecastChartData}>
+                      <CartesianGrid strokeDasharray="3 3" stroke="#e2e8f0" />
+                      <XAxis dataKey="name" tick={{ fontSize: 12 }} />
+                      <YAxis tick={{ fontSize: 12 }} />
+                      <Tooltip />
+                      <Bar dataKey="demand" fill="#2563eb" name="Avg Daily Demand" radius={[4, 4, 0, 0]} />
+                    </BarChart>
+                  </ResponsiveContainer>
+                ) : (
+                  <div className="d-flex align-items-center justify-content-center h-100">
+                    <div className="text-center text-muted">
+                      <FiTrendingUp size={32} className="mb-2" />
+                      <p>Computing demand forecasts...</p>
+                      <small>This uses AI analysis and may take 10-15 seconds</small>
+                    </div>
+                  </div>
+                )}
               </div>
             </Card.Body>
           </Card>

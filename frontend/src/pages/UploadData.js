@@ -45,7 +45,9 @@ const UploadData = () => {
         [type]: { 
           ...prev[type], 
           status: 'success', 
-          message: response.message || `Successfully uploaded ${response.records_processed || 0} records`
+          message: response.rows_processed !== undefined 
+            ? `${response.message || 'Successfully uploaded'} (${response.rows_processed} records)`
+            : (response.message || `Successfully uploaded ${response.records_processed || 0} records`)
         }
       }));
     } catch (error) {

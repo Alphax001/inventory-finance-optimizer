@@ -2,7 +2,7 @@ import React, { useState, useEffect } from 'react';
 import { Row, Col, Card, Table, Badge, Button, Form, Modal } from 'react-bootstrap';
 import { FiFileText, FiRefreshCw, FiPrinter, FiDownload, FiCheck, FiPackage } from 'react-icons/fi';
 import LoadingSpinner from '../components/LoadingSpinner';
-import { getPurchaseOrderSuggestions, getInventory, runAnalysisSync } from '../services/api';
+import { getPurchaseOrderSuggestions, getInventory } from '../services/api';
 
 const PurchaseOrders = () => {
   const [loading, setLoading] = useState(true);
@@ -56,15 +56,20 @@ const PurchaseOrders = () => {
     const selectedSuggestions = suggestions.filter(s => selectedItems.includes(s.sku));
     const csv = [
       ['SKU', 'Item Name', 'Quantity', 'Unit Price', 'Total', 'Supplier', 'Priority'],
-      ...selectedSuggestions.map(s => [
-        s.sku,
-        s.item_name,
-        s.suggested_quantity,
-        s.unit_price?.toFixed(2) || '0.00',
-        ((s.suggested_quantity || 0) * (s.unit_price || 0)).toFixed(2),
-        s.supplier || 'Default Supplier',
-        s.priority || 'medium'
-      ])
+      ...selectedSuggestions.map(s => {
+        const qty = Math.round(s.suggested_order_quantity ?? s.suggested_quantity ?? 0);
+        const price = s.unit_price ?? (s.estimated_cost && qty ? s.estimated_cost / qty : 0);
+        const total = s.estimated_cost ?? (qty * price);
+        return [
+          s.sku,
+          `"${(s.item_name || '').replace(/"/g, '""')}"`,
+          qty,
+          price.toFixed(2),
+          total.toFixed(2),
+          s.supplier || 'Default Supplier',
+          s.urgency || s.priority || 'medium'
+        ];
+      })
     ].map(row => row.join(',')).join('\n');
 
     const blob = new Blob([csv], { type: 'text/csv' });
@@ -81,7 +86,11 @@ const PurchaseOrders = () => {
 
   const totalValue = selectedItems.reduce((sum, sku) => {
     const item = suggestions.find(s => s.sku === sku);
-    return sum + ((item?.suggested_quantity || 0) * (item?.unit_price || 0));
+    if (!item) return sum;
+    const qty = item.suggested_order_quantity ?? item.suggested_quantity ?? 0;
+    const price = item.unit_price ?? (item.estimated_cost && qty ? item.estimated_cost / qty : 0);
+    const itemCost = item.estimated_cost ?? (qty * price);
+    return sum + itemCost;
   }, 0);
 
   return (
@@ -136,7 +145,7 @@ const PurchaseOrders = () => {
           <Card className="h-100">
             <Card.Body className="text-center">
               <h2 className="text-warning mb-1">
-                {suggestions.filter(s => s.priority === 'high').length}
+                {suggestions.filter(s => (s.urgency || s.priority) === 'high' || (s.urgency || s.priority) === 'critical').length}
               </h2>
               <small className="text-muted">High Priority</small>
             </Card.Body>
@@ -178,36 +187,42 @@ const PurchaseOrders = () => {
                 </tr>
               </thead>
               <tbody>
-                {suggestions.map((item, index) => (
-                  <tr key={index} className={selectedItems.includes(item.sku) ? 'table-active' : ''}>
-                    <td>
-                      <Form.Check 
-                        type="checkbox"
-                        checked={selectedItems.includes(item.sku)}
-                        onChange={() => handleSelectItem(item.sku)}
-                      />
-                    </td>
-                    <td><code>{item.sku}</code></td>
-                    <td>{item.item_name}</td>
-                    <td>{item.current_stock}</td>
-                    <td><strong className="text-primary">{item.suggested_quantity}</strong></td>
-                    <td>${item.unit_price?.toFixed(2) || '0.00'}</td>
-                    <td>
-                      ${((item.suggested_quantity || 0) * (item.unit_price || 0)).toFixed(2)}
-                    </td>
-                    <td>
-                      <Badge bg={
-                        item.priority === 'high' ? 'danger' :
-                        item.priority === 'medium' ? 'warning' : 'success'
-                      }>
-                        {item.priority || 'medium'}
-                      </Badge>
-                    </td>
-                    <td>
-                      <small className="text-muted">{item.reason || 'Below reorder point'}</small>
-                    </td>
-                  </tr>
-                ))}
+                {suggestions.map((item, index) => {
+                  const qty = Math.round(item.suggested_order_quantity ?? item.suggested_quantity ?? 0);
+                  const stock = item.current_quantity ?? item.current_stock ?? 0;
+                  const price = item.unit_price ?? (item.estimated_cost && qty ? item.estimated_cost / qty : 0);
+                  const total = item.estimated_cost ?? (qty * price);
+                  const urgency = item.urgency || item.priority || 'medium';
+                  return (
+                    <tr key={index} className={selectedItems.includes(item.sku) ? 'table-active' : ''}>
+                      <td>
+                        <Form.Check 
+                          type="checkbox"
+                          checked={selectedItems.includes(item.sku)}
+                          onChange={() => handleSelectItem(item.sku)}
+                        />
+                      </td>
+                      <td><code>{item.sku}</code></td>
+                      <td>{item.item_name}</td>
+                      <td>{stock}</td>
+                      <td><strong className="text-primary">{qty}</strong></td>
+                      <td>${price.toFixed(2)}</td>
+                      <td>${total.toFixed(2)}</td>
+                      <td>
+                        <Badge bg={
+                          urgency === 'critical' ? 'danger' :
+                          urgency === 'high' ? 'danger' :
+                          urgency === 'medium' ? 'warning' : 'info'
+                        }>
+                          {urgency}
+                        </Badge>
+                      </td>
+                      <td>
+                        <small className="text-muted">{item.reason || 'Below reorder point'}</small>
+                      </td>
+                    </tr>
+                  );
+                })}
               </tbody>
             </Table>
           ) : (
@@ -298,15 +313,20 @@ const PurchaseOrders = () => {
             <tbody>
               {suggestions
                 .filter(s => selectedItems.includes(s.sku))
-                .map((item, index) => (
-                  <tr key={index}>
-                    <td>{item.sku}</td>
-                    <td>{item.item_name}</td>
-                    <td>{item.suggested_quantity}</td>
-                    <td>${item.unit_price?.toFixed(2)}</td>
-                    <td>${((item.suggested_quantity || 0) * (item.unit_price || 0)).toFixed(2)}</td>
-                  </tr>
-                ))}
+                .map((item, index) => {
+                  const qty = Math.round(item.suggested_order_quantity ?? item.suggested_quantity ?? 0);
+                  const price = item.unit_price ?? (item.estimated_cost && qty ? item.estimated_cost / qty : 0);
+                  const total = item.estimated_cost ?? (qty * price);
+                  return (
+                    <tr key={index}>
+                      <td>{item.sku}</td>
+                      <td>{item.item_name}</td>
+                      <td>{qty}</td>
+                      <td>${price.toFixed(2)}</td>
+                      <td>${total.toFixed(2)}</td>
+                    </tr>
+                  );
+                })}
             </tbody>
             <tfoot>
               <tr>
